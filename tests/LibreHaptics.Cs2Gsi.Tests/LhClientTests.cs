@@ -1,0 +1,168 @@
+using System.IO.MemoryMappedFiles;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using Xunit;
+
+namespace LibreHaptics.Cs2Gsi.Tests;
+
+public sealed class LhClientTests
+{
+    [Fact]
+    public void AbiV11_StructSizes_And_Offsets_AreExact()
+    {
+        Assert.Equal(64, Marshal.SizeOf<LH_EventPacket>());
+        Assert.Equal(256, Marshal.SizeOf<LH_IPCHeader>());
+        Assert.Equal((ushort)0x0010, (ushort)LH_Flags.PreferEms);
+        Assert.Equal((ushort)0x0020, (ushort)LH_Flags.SuppressEms);
+        Assert.Equal(0xE7060113u, LH_IpcConstants.ComputeEffectHash("Flashlight"));
+        Assert.Equal(0x850757E7u, LH_IpcConstants.ComputeEffectHash("Shotgun2x"));
+
+        uint testHash = LH_IpcConstants.ComputeEffectHash("Cs2WeaponRifle");
+        var pkt = LH_EventPacket.CreateParametric(
+            LH_BusID.WeaponRecoil,
+            LH_ZoneHint.HandRight,
+            LH_Flags.ActiveBraking | LH_Flags.PreferEms,
+            1.80f, 0.20f, 0.50f, 0.18f,
+            0.95f, 0.92f, 145f, -55f, 52f,
+            LH_WaveShape.Impulse,
+            effectHash: testHash);
+        pkt.target_display_time_ns = 0x1122334455667788UL;
+        pkt.sequence_id = 77u;
+
+        byte[] wire = new byte[64];
+        LhClient.WritePacketLittleEndian(wire, in pkt);
+
+        Assert.Equal(0x1122334455667788UL, BitConverter.ToUInt64(wire, 0x00));
+        Assert.Equal(77u, BitConverter.ToUInt32(wire, 0x08));
+        Assert.Equal((byte)LH_BusID.WeaponRecoil, wire[0x0C]);
+        Assert.Equal((byte)LH_PayloadType.Parametric, wire[0x0D]);
+        Assert.Equal((byte)LH_ZoneHint.HandRight, wire[0x0E]);
+        Assert.Equal((byte)0, wire[0x0F]);
+        Assert.Equal((ushort)(LH_Flags.ActiveBraking | LH_Flags.PreferEms), BitConverter.ToUInt16(wire, 0x10));
+        Assert.Equal((ushort)0, BitConverter.ToUInt16(wire, 0x12));
+        Assert.InRange(MathF.Abs(BitConverter.ToSingle(wire, 0x14) - 1.80f), 0f, 1e-5f);
+        Assert.InRange(MathF.Abs(BitConverter.ToSingle(wire, 0x20) - 0.18f), 0f, 1e-5f);
+        Assert.InRange(MathF.Abs(BitConverter.ToSingle(wire, 0x24) - 0.95f), 0f, 1e-5f);
+        Assert.Equal((byte)LH_WaveShape.Impulse, wire[0x38]);
+        Assert.Equal((byte)0, wire[0x39]);
+        Assert.Equal((byte)0, wire[0x3A]);
+        Assert.Equal((byte)0, wire[0x3B]);
+        Assert.Equal(testHash, BitConverter.ToUInt32(wire, 0x3C));
+
+        var roundTrip = LhClient.ReadPacketLittleEndian(wire);
+        Assert.Equal(pkt.sequence_id, roundTrip.sequence_id);
+        Assert.Equal(pkt.flags, roundTrip.flags);
+        Assert.Equal(pkt.effect_hash, roundTrip.effect_hash);
+    }
+
+    [Fact]
+    public void SetActiveGameControlBytes_EncodesGameIdAtOffset0x28()
+    {
+        byte[] frame = LH_EventPacket.CreateSetActiveGameControlBytes("pc-CS2");
+        Assert.Equal(64, frame.Length);
+        Assert.Equal((byte)LH_PayloadType.Control, frame[0x0D]);
+        Assert.Equal((byte)LH_ControlOp.SetActiveGame, frame[0x24]);
+        string decoded = Encoding.UTF8.GetString(frame, 0x28, 6);
+        Assert.Equal("pc-CS2", decoded);
+        Assert.Equal(0, frame[0x28 + 6]);
+    }
+
+    [Fact]
+    public void ShmClient_WritesSpscRing_And_RecoversFromReplacedInodeAndUnlinkFallback()
+    {
+        string tempShm = Path.Combine(Path.GetTempPath(), $"lh_cs2_test_{Guid.NewGuid():N}.shm");
+        using var udpRx = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        udpRx.Client.ReceiveTimeout = 1000;
+        int udpPort = ((IPEndPoint)udpRx.Client.LocalEndPoint!).Port;
+
+        var transitions = new List<(string Prev, string Curr, string Reason)>();
+        try
+        {
+            CreateMockShm(tempShm);
+
+            using var client = new LhClient(
+                udpHost: "127.0.0.1",
+                udpPort: udpPort,
+                forceUdpOnly: false,
+                customShmFilePath: tempShm,
+                shmRetryIntervalMs: 60_000,
+                shmInodeCheckIntervalMs: 0);
+
+            client.TransportChanged += (prev, curr, reason) => transitions.Add((prev, curr, reason));
+            Assert.True(client.IsUsingSharedMemory);
+
+            var pkt = LH_EventPacket.CreateParametric(
+                LH_BusID.WeaponRecoil, LH_ZoneHint.HandRight,
+                LH_Flags.ActiveBraking | LH_Flags.PreferEms,
+                1.80f, 0.20f, 0.50f, 0.22f, 0.85f, 0.90f, 120f, -40f, 45f, LH_WaveShape.Impulse);
+
+            Assert.True(client.Send(in pkt));
+            Assert.Equal(1u, ReadRingHead(tempShm));
+
+            if (OperatingSystem.IsLinux())
+            {
+                // Replace the SHM backing file with a fresh inode (simulating LibreHaptics Player restart)
+                File.Delete(tempShm);
+                CreateMockShm(tempShm);
+
+                Assert.True(client.Send(in pkt));
+                Assert.True(client.IsUsingSharedMemory);
+                Assert.True(client.ShmReconnectCount >= 1);
+                Assert.Equal(1u, ReadRingHead(tempShm));
+            }
+
+            // Now remove the SHM file completely -> must fall back to UDP and emit transition ONCE (no spam)
+            File.Delete(tempShm);
+            int beforeCount = transitions.Count;
+            Assert.True(client.Send(in pkt));
+            Assert.False(client.IsUsingSharedMemory);
+            Assert.True(client.Send(in pkt));
+            Assert.Equal(beforeCount + 1, transitions.Count);
+
+            // Verify both fallback packets arrived over UDP
+            int received = 0;
+            var ep = new IPEndPoint(IPAddress.Any, 0);
+            Thread.Sleep(15);
+            while (udpRx.Available > 0)
+            {
+                byte[] dgram = udpRx.Receive(ref ep);
+                received += dgram.Length / 64;
+            }
+            Assert.Equal(2, received);
+        }
+        finally
+        {
+            try { File.Delete(tempShm); } catch { }
+        }
+    }
+
+    private static void CreateMockShm(string path)
+    {
+        using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+        fs.SetLength(LH_IpcConstants.TotalMemorySize);
+        using var mmf = MemoryMappedFile.CreateFromFile(
+            fs, null, LH_IpcConstants.TotalMemorySize,
+            MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, leaveOpen: true);
+        using var acc = mmf.CreateViewAccessor(0, LH_IpcConstants.TotalMemorySize, MemoryMappedFileAccess.ReadWrite);
+        var hdr = new LH_IPCHeader
+        {
+            protocol_version = LH_IpcConstants.ProtocolVersion,
+            magic_signature = LH_IpcConstants.MagicSignature,
+            ring_head = 0,
+            ring_tail = 0,
+            ring_capacity = LH_IpcConstants.DefaultRingCapacity
+        };
+        acc.Write(0, ref hdr);
+    }
+
+    private static uint ReadRingHead(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        byte[] headerBytes = new byte[16];
+        int read = fs.Read(headerBytes, 0, headerBytes.Length);
+        Assert.Equal(16, read);
+        return BitConverter.ToUInt32(headerBytes, 8);
+    }
+}

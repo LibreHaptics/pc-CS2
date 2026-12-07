@@ -1,0 +1,173 @@
+name: Build, Test & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub Release tag (defaults to v<version> from librehaptics-mod.json)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Validate librehaptics-mod.json (Schema v3)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python3 - <<'PY'
+          import json
+
+          with open("librehaptics-mod.json", "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          assert manifest["schemaVersion"] == 3, "schemaVersion must be 3"
+          assert manifest["id"] == "pc-CS2", "id must be pc-CS2"
+          assert "pc" in manifest["categories"], "categories must include pc"
+          pc = manifest["targets"]["pc"]
+          assert pc["steamAppId"] == 730, "steamAppId must be 730"
+          assert pc["steamFolderName"] == "Counter-Strike Global Offensive"
+          assert pc["protonSupport"] == "native"
+          assert pc["uninstall"]["uninstallApk"] is False
+          assert pc["install"]["steps"][0]["fileName"] == "gamestate_integration_librehaptics.cfg"
+          print("librehaptics-mod.json validation passed.")
+          PY
+
+      - name: Run xUnit tests (Release)
+        run: dotnet test tests/LibreHaptics.Cs2Gsi.Tests/LibreHaptics.Cs2Gsi.Tests.csproj -c Release --verbosity normal
+
+      - name: Run built-in --self-test
+        run: dotnet run --project src/LibreHaptics.Cs2Gsi/LibreHaptics.Cs2Gsi.csproj -c Release -- --self-test
+
+  publish:
+    name: Publish (${{ matrix.rid }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+            archive: LibreHaptics-CS2-linux-x64.tar.gz
+          - os: windows-latest
+            rid: win-x64
+            archive: LibreHaptics-CS2-win-x64.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish self-contained single-file (${{ matrix.rid }})
+        run: |
+          dotnet publish src/LibreHaptics.Cs2Gsi/LibreHaptics.Cs2Gsi.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -p:DebugSymbols=false -o publish/${{ matrix.rid }}
+
+      - name: Verify published binary and package tar.gz (Linux)
+        if: matrix.rid == 'linux-x64'
+        shell: bash
+        run: |
+          chmod +x publish/linux-x64/LibreHaptics.Cs2Gsi
+          ./publish/linux-x64/LibreHaptics.Cs2Gsi --self-test
+          mkdir -p staging/LibreHaptics-CS2-linux-x64 dist
+          cp publish/linux-x64/LibreHaptics.Cs2Gsi staging/LibreHaptics-CS2-linux-x64/
+          cp config/gamestate_integration_librehaptics.cfg README.md LICENSE-MIT LICENSE-APACHE staging/LibreHaptics-CS2-linux-x64/
+          chmod +x staging/LibreHaptics-CS2-linux-x64/LibreHaptics.Cs2Gsi
+          tar -czf dist/${{ matrix.archive }} -C staging LibreHaptics-CS2-linux-x64
+
+      - name: Verify published binary and package zip (Windows)
+        if: matrix.rid == 'win-x64'
+        shell: pwsh
+        run: |
+          & .\publish\win-x64\LibreHaptics.Cs2Gsi.exe --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path staging\LibreHaptics-CS2-win-x64, dist | Out-Null
+          Copy-Item publish\win-x64\LibreHaptics.Cs2Gsi.exe staging\LibreHaptics-CS2-win-x64\
+          Copy-Item config\gamestate_integration_librehaptics.cfg, README.md, LICENSE-MIT, LICENSE-APACHE staging\LibreHaptics-CS2-win-x64\
+          Compress-Archive -Path staging\LibreHaptics-CS2-win-x64 -DestinationPath dist\${{ matrix.archive }} -Force
+
+      - name: Upload packaged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.rid }}
+          path: dist/${{ matrix.archive }}
+
+  release:
+    name: Publish GitHub Release
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download published artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble release assets and SHA256 checksums
+        id: prep
+        shell: bash
+        run: |
+          mkdir -p release-dist
+          cp artifacts/release-linux-x64/LibreHaptics-CS2-linux-x64.tar.gz release-dist/
+          cp artifacts/release-win-x64/LibreHaptics-CS2-win-x64.zip release-dist/
+          cp config/gamestate_integration_librehaptics.cfg release-dist/
+
+          (
+            cd release-dist
+            sha256sum LibreHaptics-CS2-linux-x64.tar.gz > LibreHaptics-CS2-linux-x64.tar.gz.sha256
+            sha256sum LibreHaptics-CS2-win-x64.zip > LibreHaptics-CS2-win-x64.zip.sha256
+            sha256sum gamestate_integration_librehaptics.cfg > gamestate_integration_librehaptics.cfg.sha256
+            sha256sum LibreHaptics-CS2-linux-x64.tar.gz LibreHaptics-CS2-win-x64.zip gamestate_integration_librehaptics.cfg > SHA256SUMS.txt
+          )
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            VER=$(python3 -c 'import json; print(json.load(open("librehaptics-mod.json"))["version"])')
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          ls -lh release-dist/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.prep.outputs.tag }}
+          files: |
+            release-dist/LibreHaptics-CS2-linux-x64.tar.gz
+            release-dist/LibreHaptics-CS2-linux-x64.tar.gz.sha256
+            release-dist/LibreHaptics-CS2-win-x64.zip
+            release-dist/LibreHaptics-CS2-win-x64.zip.sha256
+            release-dist/gamestate_integration_librehaptics.cfg
+            release-dist/gamestate_integration_librehaptics.cfg.sha256
+            release-dist/SHA256SUMS.txt
+          generate_release_notes: true

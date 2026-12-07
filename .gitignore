@@ -1,0 +1,29 @@
+# .NET build artifacts
+bin/
+obj/
+out/
+dist/
+publish/
+*.user
+*.suo
+*.cache
+*.nupkg
+*.snupkg
+TestResults/
+coverage*.xml
+
+# IDE / editors
+.vs/
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local user configs / logs
+*.log
+config.local.json

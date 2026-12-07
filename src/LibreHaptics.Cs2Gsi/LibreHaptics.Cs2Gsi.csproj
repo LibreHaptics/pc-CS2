@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>LibreHaptics.Cs2Gsi</RootNamespace>
+    <AssemblyName>LibreHaptics.Cs2Gsi</AssemblyName>
+    <Version>1.0.0</Version>
+    <Authors>LibreHaptics</Authors>
+    <Product>LibreHaptics Counter-Strike 2 GSI Bridge</Product>
+    <Description>Cross-platform LibreHaptics ABI v1.1 haptics bridge for Counter-Strike 2 using official Valve Game State Integration (GSI).</Description>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+    <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="LibreHaptics.Cs2Gsi.Tests" />
+  </ItemGroup>
+
+</Project>
