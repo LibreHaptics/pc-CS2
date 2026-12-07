@@ -111,31 +111,97 @@ public sealed class LhClientTests
                 Assert.True(client.IsUsingSharedMemory);
                 Assert.True(client.ShmReconnectCount >= 1);
                 Assert.Equal(1u, ReadRingHead(tempShm));
+
+                // Remove the POSIX SHM file completely -> must fall back to UDP and emit transition ONCE (no spam)
+                File.Delete(tempShm);
+            }
+            else
+            {
+                // On Windows, mapped backing files cannot be unlinked while open; Player shutdown clears magic_signature to 0
+                ClearShmMagic(tempShm);
             }
 
-            // Now remove the SHM file completely -> must fall back to UDP and emit transition ONCE (no spam)
-            File.Delete(tempShm);
             int beforeCount = transitions.Count;
             Assert.True(client.Send(in pkt));
             Assert.False(client.IsUsingSharedMemory);
             Assert.True(client.Send(in pkt));
             Assert.Equal(beforeCount + 1, transitions.Count);
 
-            // Verify both fallback packets arrived over UDP
-            int received = 0;
-            var ep = new IPEndPoint(IPAddress.Any, 0);
-            Thread.Sleep(15);
-            while (udpRx.Available > 0)
-            {
-                byte[] dgram = udpRx.Receive(ref ep);
-                received += dgram.Length / 64;
-            }
+            // Verify both fallback packets arrived over UDP (bounded wait for loaded CI runners)
+            int received = ReceiveUdpPacketCount(udpRx, expectedCount: 2, timeoutMs: 500);
             Assert.Equal(2, received);
         }
         finally
         {
             try { File.Delete(tempShm); } catch { }
         }
+    }
+
+    [Fact]
+    public void ShmClient_FallsBackToUdp_WhenMagicSignatureIsCleared()
+    {
+        string tempShm = Path.Combine(Path.GetTempPath(), $"lh_cs2_magic_{Guid.NewGuid():N}.shm");
+        using var udpRx = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        udpRx.Client.ReceiveTimeout = 500;
+        int udpPort = ((IPEndPoint)udpRx.Client.LocalEndPoint!).Port;
+
+        try
+        {
+            CreateMockShm(tempShm);
+            using var client = new LhClient(
+                udpHost: "127.0.0.1",
+                udpPort: udpPort,
+                forceUdpOnly: false,
+                customShmFilePath: tempShm,
+                shmRetryIntervalMs: 60_000,
+                shmInodeCheckIntervalMs: 60_000);
+
+            Assert.True(client.IsUsingSharedMemory);
+
+            ClearShmMagic(tempShm);
+
+            var pkt = LH_EventPacket.CreateParametric(
+                LH_BusID.CriticalImpact, LH_ZoneHint.Torso,
+                LH_Flags.ActiveBraking | LH_Flags.SuppressEms,
+                0f, 0.2f, 0.9f, 0.5f, 0.7f, 0.8f, 180f, -50f, 60f, LH_WaveShape.Triangle);
+
+            Assert.True(client.Send(in pkt));
+            Assert.False(client.IsUsingSharedMemory);
+            Assert.Equal(1, ReceiveUdpPacketCount(udpRx, expectedCount: 1, timeoutMs: 500));
+        }
+        finally
+        {
+            try { File.Delete(tempShm); } catch { }
+        }
+    }
+
+    private static void ClearShmMagic(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+        fs.Seek(4, SeekOrigin.Begin);
+        fs.Write(new byte[4], 0, 4);
+        fs.Flush(flushToDisk: false);
+    }
+
+    private static int ReceiveUdpPacketCount(UdpClient udpRx, int expectedCount, int timeoutMs)
+    {
+        int received = 0;
+        var ep = new IPEndPoint(IPAddress.Any, 0);
+        long deadline = Environment.TickCount64 + timeoutMs;
+
+        while (received < expectedCount && Environment.TickCount64 < deadline)
+        {
+            while (udpRx.Available > 0)
+            {
+                byte[] dgram = udpRx.Receive(ref ep);
+                received += dgram.Length / 64;
+            }
+            if (received < expectedCount)
+            {
+                Thread.Sleep(5);
+            }
+        }
+        return received;
     }
 
     private static void CreateMockShm(string path)

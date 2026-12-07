@@ -513,19 +513,26 @@ internal sealed class Program
             {
                 var proc = new GsiHapticsProcessor(udpClient, verboseLog: false);
 
-                static List<LH_EventPacket> ReceiveAll(UdpClient sock)
+                static List<LH_EventPacket> ReceiveAll(UdpClient sock, int minExpected = 0, int waitMs = 150)
                 {
                     var list = new List<LH_EventPacket>();
                     var ep = new IPEndPoint(IPAddress.Any, 0);
-                    while (sock.Available > 0)
+                    long deadline = Environment.TickCount64 + waitMs;
+                    do
                     {
-                        byte[] data = sock.Receive(ref ep);
-                        Assert(data.Length > 0 && data.Length % 64 == 0, $"Datagram must be N*64 B, got {data.Length}");
-                        for (int off = 0; off < data.Length; off += 64)
+                        while (sock.Available > 0)
                         {
-                            list.Add(LhClient.ReadPacketLittleEndian(data.AsSpan(off, 64)));
+                            byte[] data = sock.Receive(ref ep);
+                            Assert(data.Length > 0 && data.Length % 64 == 0, $"Datagram must be N*64 B, got {data.Length}");
+                            for (int off = 0; off < data.Length; off += 64)
+                            {
+                                list.Add(LhClient.ReadPacketLittleEndian(data.AsSpan(off, 64)));
+                            }
                         }
+                        if (list.Count >= minExpected) break;
+                        Thread.Sleep(5);
                     }
+                    while (Environment.TickCount64 < deadline);
                     return list;
                 }
 
@@ -548,7 +555,7 @@ internal sealed class Program
                   }
                 }
                 """, 1000);
-                _ = ReceiveAll(rx);
+                _ = ReceiveAll(rx, minExpected: 1);
 
                 // AK-47 shot -> HandRight PreferEms + Torso shoulder SuppressEms
                 Feed("""
@@ -562,7 +569,7 @@ internal sealed class Program
                   }
                 }
                 """, 1050);
-                var akPkts = ReceiveAll(rx);
+                var akPkts = ReceiveAll(rx, minExpected: 2);
                 Assert(akPkts.Any(p => p.bus_id == LH_BusID.WeaponRecoil && p.zone_hint == LH_ZoneHint.HandRight && (p.flags & LH_Flags.PreferEms) != 0),
                     "AK-47 shot must emit HandRight WeaponRecoil with PreferEms");
                 Assert(akPkts.Any(p => p.bus_id == LH_BusID.WeaponRecoil && p.zone_hint == LH_ZoneHint.Torso && (p.flags & LH_Flags.SuppressEms) != 0),
@@ -580,7 +587,7 @@ internal sealed class Program
                   }
                 }
                 """, 1150);
-                var armorPkts = ReceiveAll(rx);
+                var armorPkts = ReceiveAll(rx, minExpected: 1);
                 Assert(armorPkts.Count == 1 && armorPkts[0].bus_id == LH_BusID.CriticalImpact && (armorPkts[0].flags & LH_Flags.SuppressEms) != 0,
                     "Armor hit must emit 1 CriticalImpact with SuppressEms");
 
@@ -595,7 +602,7 @@ internal sealed class Program
                   }
                 }
                 """, 1250);
-                Assert(ReceiveAll(rx).Count == 0, "Spectator filter must ignore remote player state");
+                Assert(ReceiveAll(rx, minExpected: 0, waitMs: 25).Count == 0, "Spectator filter must ignore remote player state");
 
                 Assert(udpClient.PacketsSent >= 3 && udpClient.SendErrors == 0, "UDP self-test packets delivered without errors");
                 Console.WriteLine($"[PASS] Test 2: UDP loopback (127.0.0.1:{rxPort}) & CS2 GSI state machine ({udpClient.PacketsSent} packets)");
@@ -603,7 +610,7 @@ internal sealed class Program
             }
 
             // 3. 128 KB Shared Memory SPSC ring write & Linux inode replacement refresh
-            string tempShm = Path.Combine(Path.GetTempPath(), $"lh_cs2_selftest_{Environment.ProcessId}.shm");
+            string tempShm = Path.Combine(Path.GetTempPath(), $"lh_cs2_selftest_{Guid.NewGuid():N}.shm");
             try
             {
                 InitializeMockShmFile(tempShm);
@@ -670,8 +677,17 @@ internal sealed class Program
                 using var badTokenResp = await http.PostAsync("/", new StringContent("""{"auth":{"token":"WRONG"}}""", Encoding.UTF8, "application/json")).ConfigureAwait(false);
                 Assert(badTokenResp.StatusCode == HttpStatusCode.Forbidden, $"Wrong token must return 403, got {badTokenResp.StatusCode}");
 
-                using var oversizedResp = await http.PostAsync("/", new StringContent(new string('A', 5000), Encoding.UTF8, "application/json")).ConfigureAwait(false);
-                Assert(oversizedResp.StatusCode == HttpStatusCode.RequestEntityTooLarge, $"Oversized body must return 413, got {oversizedResp.StatusCode}");
+                using (var tcp = new TcpClient())
+                {
+                    await tcp.ConnectAsync(IPAddress.Loopback, server.BoundPort).ConfigureAwait(false);
+                    using NetworkStream ns = tcp.GetStream();
+                    byte[] reqBytes = Encoding.ASCII.GetBytes("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5000\r\n\r\n");
+                    await ns.WriteAsync(reqBytes).ConfigureAwait(false);
+                    await ns.FlushAsync().ConfigureAwait(false);
+                    using var sr = new StreamReader(ns, Encoding.ASCII);
+                    string statusLine = await sr.ReadLineAsync().ConfigureAwait(false) ?? string.Empty;
+                    Assert(statusLine.Contains("413", StringComparison.Ordinal), $"Oversized body must return 413, got '{statusLine}'");
+                }
 
                 using var validResp = await http.PostAsync("/", new StringContent("""{"auth":{"token":"SELF_TEST_SECRET_TOKEN"}}""", Encoding.UTF8, "application/json")).ConfigureAwait(false);
                 Assert(validResp.StatusCode == HttpStatusCode.OK && Volatile.Read(ref receivedValid) == 1,
@@ -695,7 +711,7 @@ internal sealed class Program
 
     private static void InitializeMockShmFile(string path)
     {
-        using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite);
         fs.SetLength(LH_IpcConstants.TotalMemorySize);
         using var mmf = MemoryMappedFile.CreateFromFile(
             fs, null, LH_IpcConstants.TotalMemorySize,

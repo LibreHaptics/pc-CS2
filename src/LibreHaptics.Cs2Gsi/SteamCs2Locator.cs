@@ -402,11 +402,13 @@ public static class SteamCs2Locator
     private static SteamInstallKind ClassifyKind(string canonical, string raw, SteamInstallKind fallback, bool isWindows)
     {
         if (isWindows) return SteamInstallKind.Windows;
-        if (canonical.Contains("com.valvesoftware.Steam", StringComparison.OrdinalIgnoreCase) ||
-            raw.Contains("com.valvesoftware.Steam", StringComparison.OrdinalIgnoreCase))
+        string canonicalNorm = canonical.Replace('\\', '/');
+        string rawNorm = raw.Replace('\\', '/');
+        if (canonicalNorm.Contains("com.valvesoftware.Steam", StringComparison.OrdinalIgnoreCase) ||
+            rawNorm.Contains("com.valvesoftware.Steam", StringComparison.OrdinalIgnoreCase))
             return SteamInstallKind.Flatpak;
-        if (canonical.Contains("/snap/steam/", StringComparison.OrdinalIgnoreCase) ||
-            raw.Contains("/snap/steam/", StringComparison.OrdinalIgnoreCase))
+        if (canonicalNorm.Contains("/snap/steam/", StringComparison.OrdinalIgnoreCase) ||
+            rawNorm.Contains("/snap/steam/", StringComparison.OrdinalIgnoreCase))
             return SteamInstallKind.Snap;
         return fallback;
     }

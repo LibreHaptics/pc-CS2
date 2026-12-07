@@ -488,6 +488,7 @@ public sealed class GsiHttpServer : IAsyncDisposable
         {
             await stream.WriteAsync(bytes, ct).ConfigureAwait(false);
             await stream.FlushAsync(ct).ConfigureAwait(false);
+            try { stream.Socket.Shutdown(SocketShutdown.Send); } catch { }
         }
         catch
         {
