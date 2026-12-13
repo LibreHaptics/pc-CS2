@@ -158,10 +158,21 @@ jobs:
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           ls -lh release-dist/
 
+      - name: Generate AI release notes
+        id: ai_changelog
+        uses: LibreHaptics/.github/actions/ai-changelog@main
+        with:
+          tag: ${{ steps.prep.outputs.tag }}
+          openrouter_api_key: ${{ secrets.OPENROUTER_API_KEY }}
+          output_file: ${{ runner.temp }}/RELEASE_NOTES.md
+          fetch_history: "true"
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.prep.outputs.tag }}
+          body_path: ${{ steps.ai_changelog.outputs.generated == 'true' && steps.ai_changelog.outputs.notes_file || '' }}
+          generate_release_notes: ${{ steps.ai_changelog.outputs.generated != 'true' }}
           files: |
             release-dist/LibreHaptics-CS2-linux-x64.tar.gz
             release-dist/LibreHaptics-CS2-linux-x64.tar.gz.sha256
@@ -170,4 +181,3 @@ jobs:
             release-dist/gamestate_integration_librehaptics.cfg
             release-dist/gamestate_integration_librehaptics.cfg.sha256
             release-dist/SHA256SUMS.txt
-          generate_release_notes: true
