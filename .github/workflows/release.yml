@@ -163,7 +163,7 @@ jobs:
         uses: LibreHaptics/.github/actions/ai-changelog@main
         with:
           tag: ${{ steps.prep.outputs.tag }}
-          openrouter_api_key: ${{ secrets.OPENROUTER_API_KEY }}
+          openrouter_api_key: ${{ secrets.OPENROUTER_FREE_GEMMA || secrets.OPENROUTER_API_KEY }}
           output_file: ${{ runner.temp }}/RELEASE_NOTES.md
           fetch_history: "true"
 
