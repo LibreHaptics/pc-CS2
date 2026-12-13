@@ -65,8 +65,68 @@ public sealed class LhClientTests
         Assert.Equal((byte)LH_PayloadType.Control, frame[0x0D]);
         Assert.Equal((byte)LH_ControlOp.SetActiveGame, frame[0x24]);
         string decoded = Encoding.UTF8.GetString(frame, 0x28, 6);
+        Assert.Equal(6, "pc-CS2".Length);
         Assert.Equal("pc-CS2", decoded);
         Assert.Equal(0, frame[0x28 + 6]);
+
+        uint stopHash = LH_IpcConstants.ComputeEffectHash("Cs2Fire");
+        byte[] stopFrame = LH_EventPacket.CreateStopByHashControlBytes(stopHash);
+        Assert.Equal(64, stopFrame.Length);
+        Assert.Equal((byte)LH_PayloadType.Control, stopFrame[0x0D]);
+        Assert.Equal((byte)LH_ControlOp.StopByHash, stopFrame[0x24]);
+        Assert.Equal(stopHash, BitConverter.ToUInt32(stopFrame, 0x3C));
+    }
+
+    [Fact]
+    public void SetActiveGame_ReannouncesOnTransportTransitions_And_StopByHashTransmitsOverUdp()
+    {
+        string tempShm = Path.Combine(Path.GetTempPath(), $"lh_cs2_reannounce_{Guid.NewGuid():N}.shm");
+        using var udpRx = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        udpRx.Client.ReceiveTimeout = 500;
+        int udpPort = ((IPEndPoint)udpRx.Client.LocalEndPoint!).Port;
+
+        try
+        {
+            CreateMockShm(tempShm);
+            using var client = new LhClient(
+                udpHost: "127.0.0.1",
+                udpPort: udpPort,
+                forceUdpOnly: false,
+                customShmFilePath: tempShm,
+                shmRetryIntervalMs: 60_000,
+                shmInodeCheckIntervalMs: 0);
+
+            Assert.True(client.SendSetActiveGame("pc-CS2"));
+
+            // Invalidate SHM -> falls back to UDP, must re-announce SetActiveGame("pc-CS2") + deliver StopByHash
+            ClearShmMagic(tempShm);
+            uint fireHash = LH_IpcConstants.ComputeEffectHash("Cs2Fire");
+            Assert.True(client.SendStopByHash(fireHash));
+
+            var receivedControlOps = new List<byte>();
+            var ep = new IPEndPoint(IPAddress.Any, 0);
+            long deadline = Environment.TickCount64 + 500;
+            while (receivedControlOps.Count < 2 && Environment.TickCount64 < deadline)
+            {
+                while (udpRx.Available > 0)
+                {
+                    byte[] dgram = udpRx.Receive(ref ep);
+                    for (int off = 0; off + 64 <= dgram.Length; off += 64)
+                    {
+                        Assert.Equal((byte)LH_PayloadType.Control, dgram[off + 0x0D]);
+                        receivedControlOps.Add(dgram[off + 0x24]);
+                    }
+                }
+                if (receivedControlOps.Count < 2) Thread.Sleep(5);
+            }
+
+            Assert.Contains((byte)LH_ControlOp.SetActiveGame, receivedControlOps);
+            Assert.Contains((byte)LH_ControlOp.StopByHash, receivedControlOps);
+        }
+        finally
+        {
+            try { File.Delete(tempShm); } catch { }
+        }
     }
 
     [Fact]
@@ -230,5 +290,39 @@ public sealed class LhClientTests
         int read = fs.Read(headerBytes, 0, headerBytes.Length);
         Assert.Equal(16, read);
         return BitConverter.ToUInt32(headerBytes, 8);
+    }
+
+    [Fact]
+    public async Task ConcurrentSendsOverUdp_AreThreadSafeAndDeliverAllPackets()
+    {
+        using var udpRx = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        udpRx.Client.ReceiveTimeout = 1000;
+        int port = ((IPEndPoint)udpRx.Client.LocalEndPoint!).Port;
+
+        using var client = new LhClient("127.0.0.1", port, forceUdpOnly: true);
+        const int workers = 4;
+        const int perWorker = 25;
+        var tasks = new Task[workers];
+
+        for (int w = 0; w < workers; w++)
+        {
+            tasks[w] = Task.Run(() =>
+            {
+                for (int i = 0; i < perWorker; i++)
+                {
+                    var pkt = LH_EventPacket.CreateParametric(
+                        LH_BusID.WeaponRecoil, LH_ZoneHint.HandRight,
+                        LH_Flags.ActiveBraking | LH_Flags.PreferEms,
+                        1.80f, 0.20f, 0.50f, 0.22f, 0.85f, 0.90f, 120f, -40f, 45f, LH_WaveShape.Impulse);
+                    Assert.True(client.Send(in pkt));
+                }
+            });
+        }
+
+        await Task.WhenAll(tasks);
+        Assert.Equal(workers * perWorker, client.PacketsSent);
+        Assert.Equal(0, client.SendErrors);
+        int received = ReceiveUdpPacketCount(udpRx, expectedCount: workers * perWorker, timeoutMs: 1000);
+        Assert.Equal(workers * perWorker, received);
     }
 }

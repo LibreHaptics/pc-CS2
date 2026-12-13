@@ -67,6 +67,22 @@ No Administrator privileges are required. The bridge binds only to `127.0.0.1:30
 - The bridge handles `SIGTERM` and `SIGINT` cleanly, so you can also run it as a `systemd --user` background service.
 - On Linux, the bridge uses LibreHaptics 128 KB Shared Memory (`/dev/shm/librehaptics_loom_v1`) when available and automatically switches to local UDP (`127.0.0.1:19800`) if LibreHaptics Player restarts or is closed.
 
+## Automatic Startup
+
+You do not have to start the bridge manually every time you play:
+
+- **Built-in LibreHaptics Player auto-start (easiest):** When **Counter-Strike 2 (`pc-CS2`)** is installed from LibreHaptics Player's catalog and **Auto-start Counter-Strike 2 GSI bridge (:3000) when CS2 runs** is enabled in Settings, LibreHaptics Player starts and stops the CS2 GSI receiver automatically whenever `cs2` / `cs2.exe` runs.
+- **Standalone bridge on OS login (Linux `systemd --user` / XDG, Windows HKCU Run):**
+  ```bash
+  ./LibreHaptics.Cs2Gsi --install-autostart
+  ```
+  (On Windows: `.\LibreHaptics.Cs2Gsi.exe --install-autostart`, no Administrator rights required.) Remove it anytime with `--uninstall-autostart`.
+- **Steam Launch Options (starts only while CS2 runs):**
+  ```bash
+  ./LibreHaptics.Cs2Gsi --steam-launch-options
+  ```
+  Paste the printed line into **Steam -> Counter-Strike 2 -> Properties -> Launch Options**.
+
 ## Configuration
 
 Generate an editable JSON configuration file with:
@@ -96,6 +112,9 @@ Inside `config.json`, you can customize:
 |---|---|
 | `--install-cfg` | Auto-detect CS2 and install `gamestate_integration_librehaptics.cfg` |
 | `--uninstall-cfg` | Remove `gamestate_integration_librehaptics.cfg` without touching other `.cfg` files |
+| `--install-autostart` | Register automatic background startup on OS login (`systemd --user` / XDG on Linux, HKCU Run on Windows) |
+| `--uninstall-autostart` | Remove automatic background startup registration |
+| `--steam-launch-options` | Print ready-to-paste Steam Launch Options to start the bridge with CS2 |
 | `--cs2-dir <path>` | Manually specify the CS2 install folder for install or uninstall |
 | `--init-config` | Create a default `config.json` file |
 | `--config <path>` | Use a custom JSON config file path |

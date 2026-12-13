@@ -21,7 +21,7 @@
       ],
       "protonSupport": "native",
       "releaseUrl": "https://github.com/LibreHaptics/pc-CS2/releases",
-      "note": "Installs the VAC-safe Valve Game State Integration config (gamestate_integration_librehaptics.cfg) into game/csgo/cfg. To feel haptics in-game, also download and run the companion LibreHaptics.Cs2Gsi bridge (Linux or Windows) from GitHub Releases alongside LibreHaptics Player.",
+      "note": "Installs the VAC-safe Valve Game State Integration config (gamestate_integration_librehaptics.cfg) into game/csgo/cfg. LibreHaptics Player Desktop automatically starts its built-in CS2 GSI bridge when Counter-Strike 2 runs (configurable in Settings). You can also run the standalone LibreHaptics.Cs2Gsi bridge with --install-autostart.",
       "detection": {
         "matchMode": "all",
         "versionSource": "auto",

@@ -5,9 +5,10 @@ namespace LibreHaptics.Cs2Gsi;
 /// <summary>
 /// Counter-Strike 2 Game State Integration state machine that synthesizes LibreHaptics ABI v1.1 packets.
 /// </summary>
-public sealed class GsiHapticsProcessor
+public sealed class GsiHapticsProcessor : IDisposable
 {
     private const long ReconnectResetThresholdMs = 4000;
+    private const long HeartbeatIdleCutoffMs = 35_000;
     private const long FireRateLimitMs = 320;
     private const long SmokeRateLimitMs = 650;
     private const long BombActionRateLimitMs = 450;
@@ -20,6 +21,10 @@ public sealed class GsiHapticsProcessor
     private const float ShoulderRightY = 0.60f;
     private const float ShoulderFrontZ = 0.92f;
     private const float HeadY = 1.35f;
+    private const float HeartX = -0.30f;
+    private const float HeartY = 0.65f;
+    private const float HeartZ = 0.95f;
+    private const float HeartSpread = 0.42f;
 
     // Precomputed FNV-1a effect hashes for optional .lhfx overrides
     private static readonly uint HashWeaponSniper = LH_IpcConstants.ComputeEffectHash("Cs2WeaponSniper");
@@ -45,9 +50,15 @@ public sealed class GsiHapticsProcessor
     private static readonly uint HashKillHeadshot = LH_IpcConstants.ComputeEffectHash("Cs2KillHeadshot");
     private static readonly uint HashMvp = LH_IpcConstants.ComputeEffectHash("Cs2Mvp");
 
+    private readonly object _stateLock = new();
     private readonly ILhPacketSink _client;
     private readonly Cs2Config _config;
     private readonly bool _verboseLog;
+    private readonly bool _enableBackgroundTimer;
+    private readonly Func<long> _clockMs;
+    private Timer? _heartbeatTimer;
+    private bool _heartbeatTimerRunning;
+    private bool _disposed;
 
     private int _prevHealth = -1;
     private int _prevArmor = -1;
@@ -65,25 +76,37 @@ public sealed class GsiHapticsProcessor
     private string _prevRoundPhase = string.Empty;
     private string _prevMapPhase = string.Empty;
     private string _activeWeapon = string.Empty;
+    private string _mySteamId = string.Empty;
     private bool _wasAlive = true;
     private bool _wasSpectating;
     private bool _inMenu;
 
     private bool _isReloading;
     private bool _isPlantingOrDefusing;
+    private bool _c4EquippedForPlant;
+    private bool _fireSustainedActive;
+    private bool _smokeSustainedActive;
 
     private long _lastRequestMs;
     private long _lastFirePulseMs;
     private long _lastSmokePulseMs;
     private long _lastBombActionPulseMs;
-    private long _lastHeartbeatPulseMs;
+    private long _nextHeartbeatMs;
+    private long _pendingDubMs;
 
-    public GsiHapticsProcessor(ILhPacketSink client, Cs2Config? config = null, bool? verboseLog = null)
+    public GsiHapticsProcessor(
+        ILhPacketSink client,
+        Cs2Config? config = null,
+        bool? verboseLog = null,
+        bool enableBackgroundTimer = false,
+        Func<long>? clockMs = null)
     {
         _client = client ?? throw new ArgumentNullException(nameof(client));
         _config = config ?? new Cs2Config();
         _config.Normalize();
         _verboseLog = verboseLog ?? !_config.Quiet;
+        _enableBackgroundTimer = enableBackgroundTimer;
+        _clockMs = clockMs ?? (() => Environment.TickCount64);
     }
 
     /// <summary>
@@ -91,6 +114,15 @@ public sealed class GsiHapticsProcessor
     /// </summary>
     public void ResetTrackingState()
     {
+        lock (_stateLock)
+        {
+            ResetTrackingLocked();
+        }
+    }
+
+    private void ResetTrackingLocked()
+    {
+        StopSustainedEffectsLocked();
         _prevHealth = -1;
         _prevArmor = -1;
         _prevHelmet = null;
@@ -103,18 +135,118 @@ public sealed class GsiHapticsProcessor
         _activeWeapon = string.Empty;
         _isReloading = false;
         _isPlantingOrDefusing = false;
+        _c4EquippedForPlant = false;
         _lastFirePulseMs = 0;
         _lastSmokePulseMs = 0;
         _lastBombActionPulseMs = 0;
-        _lastHeartbeatPulseMs = 0;
+        StopHeartbeatLocked();
+    }
+
+    private void StopSustainedEffectsLocked()
+    {
+        if (_fireSustainedActive)
+        {
+            _client.SendStopByHash(HashFire);
+            _fireSustainedActive = false;
+        }
+        if (_smokeSustainedActive)
+        {
+            _client.SendStopByHash(HashSmoke);
+            _smokeSustainedActive = false;
+        }
+    }
+
+    private void StopHeartbeatLocked()
+    {
+        _nextHeartbeatMs = 0;
+        _pendingDubMs = 0;
+        UpdateHeartbeatTimerLocked(shouldRun: false);
+    }
+
+    private void UpdateHeartbeatTimerLocked(bool shouldRun)
+    {
+        if (!_enableBackgroundTimer || _disposed)
+        {
+            if (_heartbeatTimerRunning && _heartbeatTimer != null)
+            {
+                _heartbeatTimerRunning = false;
+                try { _heartbeatTimer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+            }
+            return;
+        }
+
+        if (shouldRun && !_heartbeatTimerRunning)
+        {
+            _heartbeatTimer ??= new Timer(static state => ((GsiHapticsProcessor)state!).OnHeartbeatTimerTick(),
+                this, Timeout.Infinite, Timeout.Infinite);
+            _heartbeatTimerRunning = true;
+            try { _heartbeatTimer.Change(180, 180); } catch { }
+        }
+        else if (!shouldRun && _heartbeatTimerRunning && _heartbeatTimer != null)
+        {
+            _heartbeatTimerRunning = false;
+            try { _heartbeatTimer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+        }
+    }
+
+    private void OnHeartbeatTimerTick()
+    {
+        TickHeartbeat(_clockMs());
+    }
+
+    /// <summary>
+    /// Advances the low-health lub-dub cardiac cycle independently of Valve's 30 s GSI idle cadence.
+    /// </summary>
+    public void TickHeartbeat(long nowMs)
+    {
+        lock (_stateLock)
+        {
+            if (_disposed || _inMenu || _wasSpectating || !_wasAlive || _prevHealth <= 0 || _prevHealth > _config.LowHealthThreshold)
+            {
+                StopHeartbeatLocked();
+                return;
+            }
+            if (_lastRequestMs > 0 && (nowMs - _lastRequestMs) > HeartbeatIdleCutoffMs)
+            {
+                StopHeartbeatLocked();
+                return;
+            }
+            ProcessHeartbeatTickLocked(nowMs);
+        }
+    }
+
+    public void Dispose()
+    {
+        Timer? timer;
+        lock (_stateLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            StopSustainedEffectsLocked();
+            _nextHeartbeatMs = 0;
+            _pendingDubMs = 0;
+            _heartbeatTimerRunning = false;
+            timer = _heartbeatTimer;
+            _heartbeatTimer = null;
+        }
+        timer?.Dispose();
     }
 
     public void ProcessGameState(JsonElement root, long nowMs)
     {
+        lock (_stateLock)
+        {
+            if (_disposed) return;
+            ProcessGameStateLocked(root, nowMs);
+        }
+    }
+
+    private void ProcessGameStateLocked(JsonElement root, long nowMs)
+    {
         // Reset state after a long GSI idle gap (> 4 s)
         if (_lastRequestMs > 0 && (nowMs - _lastRequestMs) > ReconnectResetThresholdMs)
         {
-            ResetTrackingState();
+            ResetTrackingLocked();
             _prevBombState = string.Empty;
             _prevRoundPhase = string.Empty;
             _prevMapRound = -1;
@@ -132,7 +264,7 @@ public sealed class GsiHapticsProcessor
                 string mapPhase = mapPhaseProp.GetString() ?? string.Empty;
                 if (!string.IsNullOrEmpty(_prevMapPhase) && !string.Equals(mapPhase, _prevMapPhase, StringComparison.Ordinal))
                 {
-                    ResetTrackingState();
+                    ResetTrackingLocked();
                     _prevBombState = string.Empty;
                     _prevRoundPhase = string.Empty;
                     _prevMapRound = -1;
@@ -147,7 +279,7 @@ public sealed class GsiHapticsProcessor
             {
                 if (_prevMapRound >= 0 && mapRound != _prevMapRound)
                 {
-                    ResetTrackingState();
+                    ResetTrackingLocked();
                     _prevBombState = string.Empty;
                     _wasAlive = true;
                 }
@@ -167,7 +299,7 @@ public sealed class GsiHapticsProcessor
                 if (!_inMenu)
                 {
                     _inMenu = true;
-                    ResetTrackingState();
+                    ResetTrackingLocked();
                     _prevBombState = string.Empty;
                     _prevRoundPhase = string.Empty;
                     _prevMapRound = -1;
@@ -180,14 +312,18 @@ public sealed class GsiHapticsProcessor
             if (_inMenu)
             {
                 _inMenu = false;
-                ResetTrackingState();
+                ResetTrackingLocked();
             }
 
             if (root.TryGetProperty("provider", out JsonElement providerObj) &&
                 providerObj.ValueKind == JsonValueKind.Object)
             {
-                string mySteamId = GetStringProperty(providerObj, "steamid");
-                string observedSteamId = GetStringProperty(playerObj, "steamid");
+                string mySteamId = GetIdProperty(providerObj, "steamid");
+                if (!string.IsNullOrEmpty(mySteamId))
+                {
+                    _mySteamId = mySteamId;
+                }
+                string observedSteamId = GetIdProperty(playerObj, "steamid");
 
                 if (!string.IsNullOrEmpty(mySteamId) &&
                     !string.IsNullOrEmpty(observedSteamId) &&
@@ -196,7 +332,7 @@ public sealed class GsiHapticsProcessor
                     if (!_wasSpectating)
                     {
                         _wasSpectating = true;
-                        ResetTrackingState();
+                        ResetTrackingLocked();
                     }
                     return;
                 }
@@ -204,12 +340,13 @@ public sealed class GsiHapticsProcessor
                 if (_wasSpectating)
                 {
                     _wasSpectating = false;
-                    ResetTrackingState();
+                    ResetTrackingLocked();
                 }
             }
         }
 
         // --- 1. ROUND AND C4 BOMB STATE ---
+        string currentRoundBomb = string.Empty;
         if (root.TryGetProperty("round", out JsonElement roundObj) && roundObj.ValueKind == JsonValueKind.Object)
         {
             string currentPhase = GetStringProperty(roundObj, "phase");
@@ -218,7 +355,7 @@ public sealed class GsiHapticsProcessor
             {
                 if (string.Equals(currentPhase, "freezetime", StringComparison.OrdinalIgnoreCase))
                 {
-                    ResetTrackingState();
+                    ResetTrackingLocked();
                     _prevBombState = string.Empty;
                     _wasAlive = true;
                     EmitRoundPhase(currentPhase);
@@ -231,13 +368,16 @@ public sealed class GsiHapticsProcessor
                 _prevRoundPhase = currentPhase;
             }
 
-            string bombState = GetStringProperty(roundObj, "bomb");
-            if (!string.IsNullOrEmpty(bombState))
+            currentRoundBomb = GetStringProperty(roundObj, "bomb");
+            if (!string.IsNullOrEmpty(currentRoundBomb))
             {
-                if (!string.Equals(bombState, _prevBombState, StringComparison.OrdinalIgnoreCase))
+                bool transientAction =
+                    string.Equals(currentRoundBomb, "planting", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(currentRoundBomb, "defusing", StringComparison.OrdinalIgnoreCase);
+                if (!transientAction && !string.Equals(currentRoundBomb, _prevBombState, StringComparison.OrdinalIgnoreCase))
                 {
-                    EmitBombState(bombState);
-                    _prevBombState = bombState;
+                    EmitBombState(currentRoundBomb);
+                    _prevBombState = currentRoundBomb;
                 }
             }
             else if (string.Equals(_prevRoundPhase, "freezetime", StringComparison.OrdinalIgnoreCase))
@@ -245,6 +385,25 @@ public sealed class GsiHapticsProcessor
                 _prevBombState = string.Empty;
             }
         }
+
+        string rootBombState = string.Empty;
+        bool rootBombLocalPlayer = true;
+        if (root.TryGetProperty("bomb", out JsonElement bombObj) && bombObj.ValueKind == JsonValueKind.Object)
+        {
+            rootBombState = GetStringProperty(bombObj, "state");
+            string bombPlayerId = GetIdProperty(bombObj, "player");
+            if (!string.IsNullOrEmpty(bombPlayerId) && !string.IsNullOrEmpty(_mySteamId))
+            {
+                rootBombLocalPlayer = string.Equals(bombPlayerId, _mySteamId, StringComparison.Ordinal);
+            }
+        }
+
+        // Inspect weapons BEFORE reload/plant state checks so weapons.*.state=="reloading" & weapon_c4 apply immediately.
+        JsonElement weaponsObj = default;
+        bool hasWeaponsObj = hasPlayer &&
+                             playerObj.TryGetProperty("weapons", out weaponsObj) &&
+                             weaponsObj.ValueKind == JsonValueKind.Object;
+        WeaponScanResult weaponScan = hasWeaponsObj ? InspectWeapons(weaponsObj) : default;
 
         // --- 2. PLAYER STATE, VITALS, AND ACTIVITIES ---
         if (hasPlayer &&
@@ -262,11 +421,20 @@ public sealed class GsiHapticsProcessor
 
             string currentActivity = GetStringProperty(playerObj, "activity");
 
-            // Bomb planting / defusing tactile feedback
-            if (string.Equals(currentActivity, "planting", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(currentActivity, "defusing", StringComparison.OrdinalIgnoreCase))
+            // Bomb planting / defusing tactile feedback (activity, round.bomb, root.bomb, or weapon_c4)
+            bool actPlant = string.Equals(currentActivity, "planting", StringComparison.OrdinalIgnoreCase);
+            bool actDefuse = string.Equals(currentActivity, "defusing", StringComparison.OrdinalIgnoreCase);
+            bool rndPlant = string.Equals(currentRoundBomb, "planting", StringComparison.OrdinalIgnoreCase);
+            bool rndDefuse = string.Equals(currentRoundBomb, "defusing", StringComparison.OrdinalIgnoreCase);
+            bool objPlant = rootBombLocalPlayer && string.Equals(rootBombState, "planting", StringComparison.OrdinalIgnoreCase);
+            bool objDefuse = rootBombLocalPlayer && string.Equals(rootBombState, "defusing", StringComparison.OrdinalIgnoreCase);
+            bool c4PlantState = weaponScan.IsC4PlantingState;
+
+            bool activeBombAction = actPlant || actDefuse || rndPlant || rndDefuse || objPlant || objDefuse || c4PlantState;
+            if (activeBombAction)
             {
-                bool planting = string.Equals(currentActivity, "planting", StringComparison.OrdinalIgnoreCase);
+                bool planting = actPlant || rndPlant || objPlant || c4PlantState;
+                _c4EquippedForPlant = true;
                 if (!_isPlantingOrDefusing)
                 {
                     _isPlantingOrDefusing = true;
@@ -279,14 +447,33 @@ public sealed class GsiHapticsProcessor
                     EmitBombAction(planting, isStart: false);
                 }
             }
-            else if (_isPlantingOrDefusing)
+            else
             {
-                _isPlantingOrDefusing = false;
-                Log(ConsoleColor.DarkBlue, "C4", "Stopped planting or defusing.");
+                if (_isPlantingOrDefusing)
+                {
+                    _isPlantingOrDefusing = false;
+                    Log(ConsoleColor.DarkBlue, "C4", "Stopped planting or defusing.");
+                }
+
+                if (weaponScan.IsC4Active &&
+                    string.Equals(_prevRoundPhase, "live", StringComparison.OrdinalIgnoreCase) &&
+                    string.IsNullOrEmpty(currentRoundBomb))
+                {
+                    if (!_c4EquippedForPlant)
+                    {
+                        _c4EquippedForPlant = true;
+                        EmitBombAction(planting: true, isStart: true);
+                    }
+                }
+                else if (hasWeaponsObj && !weaponScan.IsC4Active)
+                {
+                    _c4EquippedForPlant = false;
+                }
             }
 
-            // Reload detection
-            bool reloadingNow = string.Equals(currentActivity, "reloading", StringComparison.OrdinalIgnoreCase);
+            // Reload detection from both player.activity and weapons.*.state == "reloading"
+            bool reloadingNow = string.Equals(currentActivity, "reloading", StringComparison.OrdinalIgnoreCase) ||
+                                weaponScan.IsReloadingState;
             if (reloadingNow && !_isReloading)
             {
                 _isReloading = true;
@@ -303,6 +490,8 @@ public sealed class GsiHapticsProcessor
             if (_wasAlive && health == 0)
             {
                 _wasAlive = false;
+                StopSustainedEffectsLocked();
+                StopHeartbeatLocked();
                 EmitDeath();
             }
             else if (!_wasAlive && health > 0)
@@ -310,14 +499,13 @@ public sealed class GsiHapticsProcessor
                 _wasAlive = true;
             }
 
-            // Damage detection (helmet / armor / direct body)
+            // Damage detection (strict helmet shatter for Helmet hit vs Armor vs direct Body)
             if (_prevHealth != -1 && health < _prevHealth && health > 0)
             {
                 int dmg = _prevHealth - health;
                 bool armorHit = _prevArmor != -1 && armor < _prevArmor;
                 bool helmetBroken = _prevHelmet == true && helmet == false;
-                bool helmetHit = helmetBroken || (armorHit && helmet == true && dmg >= 45);
-                EmitDamage(dmg, armorHit, helmetHit);
+                EmitDamage(dmg, armorHit, helmetHit: helmetBroken);
             }
 
             // Flashbang trigger (rising edge over 50/255)
@@ -326,7 +514,7 @@ public sealed class GsiHapticsProcessor
                 EmitFlashbang(flashed);
             }
 
-            // Smoke cloud ambiance (rate-limited Environment, SuppressEms)
+            // Smoke cloud ambiance (Wave 6 ReplaceByHash | Sustained + explicit StopByHash on exit)
             if (smoked > 0)
             {
                 bool entered = _prevSmoke == 0;
@@ -336,12 +524,20 @@ public sealed class GsiHapticsProcessor
                     EmitSmoke(smoked, entered);
                 }
             }
-            else if (_prevSmoke > 0)
+            else if (_prevSmoke > 0 || _smokeSustainedActive)
             {
-                Log(ConsoleColor.Gray, "SMOKE", "Exited smoke cloud.");
+                if (_smokeSustainedActive)
+                {
+                    _client.SendStopByHash(HashSmoke);
+                    _smokeSustainedActive = false;
+                }
+                if (_prevSmoke > 0)
+                {
+                    Log(ConsoleColor.Gray, "SMOKE", "Exited smoke cloud.");
+                }
             }
 
-            // Fire / Molotov / Incendiary (rate-limited Environment, SuppressEms)
+            // Fire / Molotov / Incendiary (Wave 6 ReplaceByHash | Sustained + explicit StopByHash on exit)
             if (burning > 0)
             {
                 bool entered = _prevBurn == 0;
@@ -351,9 +547,17 @@ public sealed class GsiHapticsProcessor
                     EmitFire(burning, entered);
                 }
             }
-            else if (_prevBurn > 0)
+            else if (_prevBurn > 0 || _fireSustainedActive)
             {
-                Log(ConsoleColor.DarkYellow, "FIRE", "Exited flames.");
+                if (_fireSustainedActive)
+                {
+                    _client.SendStopByHash(HashFire);
+                    _fireSustainedActive = false;
+                }
+                if (_prevBurn > 0)
+                {
+                    Log(ConsoleColor.DarkYellow, "FIRE", "Exited flames.");
+                }
             }
 
             // Kill / headshot kill confirmation
@@ -372,22 +576,7 @@ public sealed class GsiHapticsProcessor
                 _prevRoundKillHs = roundKillHs;
             }
 
-            // Low-health heartbeat (rate-limited PlayerVitals, SuppressEms)
-            if (health > 0 && health <= _config.LowHealthThreshold)
-            {
-                long heartbeatIntervalMs = ComputeHeartbeatIntervalMs(health, _config.LowHealthThreshold);
-                if (_lastHeartbeatPulseMs == 0 || (nowMs - _lastHeartbeatPulseMs) >= heartbeatIntervalMs)
-                {
-                    _lastHeartbeatPulseMs = nowMs;
-                    EmitLowHealthHeartbeat(health);
-                }
-            }
-            else
-            {
-                _lastHeartbeatPulseMs = 0;
-            }
-
-            // Update tracked player state
+            // Update tracked player state BEFORE heartbeat check so timer sees fresh HP
             _prevHealth = health;
             _prevArmor = armor;
             if (helmet.HasValue)
@@ -397,6 +586,17 @@ public sealed class GsiHapticsProcessor
             _prevFlashed = flashed;
             _prevSmoke = smoked;
             _prevBurn = burning;
+
+            // Low-health lub-dub heartbeat
+            if (_wasAlive && health > 0 && health <= _config.LowHealthThreshold)
+            {
+                ProcessHeartbeatTickLocked(nowMs);
+                UpdateHeartbeatTimerLocked(shouldRun: _config.Effects.Heartbeat);
+            }
+            else
+            {
+                StopHeartbeatLocked();
+            }
         }
 
         // --- 2b. MATCH STATS (MVP) ---
@@ -416,49 +616,107 @@ public sealed class GsiHapticsProcessor
         }
 
         // --- 3. ACTIVE WEAPON AND RECOIL ---
-        if (hasPlayer &&
-            playerObj.TryGetProperty("weapons", out JsonElement weaponsObj) &&
-            weaponsObj.ValueKind == JsonValueKind.Object)
+        if (hasWeaponsObj)
         {
-            bool foundActive = false;
-            foreach (JsonProperty weaponProperty in weaponsObj.EnumerateObject())
+            if (weaponScan.HasSelectedWeapon)
             {
-                JsonElement weapon = weaponProperty.Value;
-                if (weapon.ValueKind != JsonValueKind.Object)
-                    continue;
-
-                if (string.Equals(GetStringProperty(weapon, "state"), "active", StringComparison.OrdinalIgnoreCase))
+                if (!string.Equals(_activeWeapon, weaponScan.Name, StringComparison.Ordinal))
                 {
-                    foundActive = true;
-                    string weaponName = GetStringProperty(weapon, "name");
-                    string weaponType = GetStringProperty(weapon, "type");
-                    int ammo = GetIntProperty(weapon, "ammo_clip", -1);
-
-                    // Weapon switch: sync ammo baseline without triggering recoil
-                    if (!string.Equals(_activeWeapon, weaponName, StringComparison.Ordinal))
+                    _activeWeapon = weaponScan.Name;
+                    _prevAmmo = weaponScan.Ammo;
+                }
+                else
+                {
+                    if (!weaponScan.IsReloadingState && !_isReloading &&
+                        _prevAmmo != -1 && weaponScan.Ammo >= 0 && weaponScan.Ammo < _prevAmmo)
                     {
-                        _activeWeapon = weaponName;
-                        _prevAmmo = ammo;
-                        break;
+                        EmitWeaponFire(weaponScan.Name, weaponScan.Type, weaponScan.Ammo);
                     }
-
-                    // Weapon fired
-                    if (_prevAmmo != -1 && ammo >= 0 && ammo < _prevAmmo && !_isReloading)
+                    if (weaponScan.Ammo >= 0)
                     {
-                        EmitWeaponFire(weaponName, weaponType, ammo);
+                        _prevAmmo = weaponScan.Ammo;
                     }
-
-                    _prevAmmo = ammo;
-                    break;
                 }
             }
-
-            if (!foundActive)
+            else
             {
                 _activeWeapon = string.Empty;
                 _prevAmmo = -1;
             }
         }
+    }
+
+    private void ProcessHeartbeatTickLocked(long nowMs)
+    {
+        if (!_config.Effects.Heartbeat || _prevHealth <= 0 || _prevHealth > _config.LowHealthThreshold)
+            return;
+
+        float urgency = 1.0f - Math.Clamp(_prevHealth / (float)Math.Max(1, _config.LowHealthThreshold), 0.0f, 1.0f);
+        float bpm = 68f + 56f * urgency;
+        long cycleMs = (long)(60000f / bpm);
+        long dubOffsetMs = Math.Clamp((long)(cycleMs * 0.24f), 180L, 260L);
+
+        if (_nextHeartbeatMs == 0 || nowMs >= _nextHeartbeatMs)
+        {
+            EmitLowHealthHeartbeat(_prevHealth, isPrimaryLub: true);
+            _pendingDubMs = nowMs + dubOffsetMs;
+            _nextHeartbeatMs = nowMs + cycleMs;
+        }
+        else if (_pendingDubMs > 0 && nowMs >= _pendingDubMs)
+        {
+            _pendingDubMs = 0;
+            EmitLowHealthHeartbeat(_prevHealth, isPrimaryLub: false);
+        }
+    }
+
+    private readonly record struct WeaponScanResult(
+        bool HasSelectedWeapon,
+        string Name,
+        string Type,
+        int Ammo,
+        bool IsReloadingState,
+        bool IsC4Active,
+        bool IsC4PlantingState);
+
+    private static WeaponScanResult InspectWeapons(JsonElement weaponsObj)
+    {
+        bool found = false;
+        string foundName = string.Empty;
+        string foundType = string.Empty;
+        int foundAmmo = -1;
+        bool isReloadingState = false;
+        bool isC4Active = false;
+        bool isC4PlantingState = false;
+
+        foreach (JsonProperty weaponProperty in weaponsObj.EnumerateObject())
+        {
+            JsonElement weapon = weaponProperty.Value;
+            if (weapon.ValueKind != JsonValueKind.Object)
+                continue;
+
+            string name = GetStringProperty(weapon, "name");
+            string state = GetStringProperty(weapon, "state");
+            bool isActive = string.Equals(state, "active", StringComparison.OrdinalIgnoreCase);
+            bool isReload = string.Equals(state, "reloading", StringComparison.OrdinalIgnoreCase);
+            bool isPlanting = string.Equals(state, "planting", StringComparison.OrdinalIgnoreCase);
+
+            if (string.Equals(name, "weapon_c4", StringComparison.OrdinalIgnoreCase))
+            {
+                if (isActive) isC4Active = true;
+                if (isPlanting) isC4PlantingState = true;
+            }
+
+            if ((isActive || isReload) && !found)
+            {
+                found = true;
+                foundName = name;
+                foundType = GetStringProperty(weapon, "type");
+                foundAmmo = GetIntProperty(weapon, "ammo_clip", -1);
+                isReloadingState = isReload;
+            }
+        }
+
+        return new WeaponScanResult(found, foundName, foundType, foundAmmo, isReloadingState, isC4Active, isC4PlantingState);
     }
 
     // =========================================================================
@@ -476,7 +734,9 @@ public sealed class GsiHapticsProcessor
         float sharpness;
         float freqHz;
         float glideHz;
-        float decayMs;
+        float handDecayMs;
+        float torsoDecayMs;
+        float torsoSpread;
         LH_WaveShape wave;
         float shoulderRatio;
         uint effectHash;
@@ -489,9 +749,11 @@ public sealed class GsiHapticsProcessor
             sharpness = 0.96f;
             freqHz = isAwp ? 52f : 72f;
             glideHz = -24f;
-            decayMs = isAwp ? 110f : 80f;
+            handDecayMs = isAwp ? 125f : 105f;
+            torsoDecayMs = isAwp ? 145f : 125f;
+            torsoSpread = 1.05f;
             wave = LH_WaveShape.Impulse;
-            shoulderRatio = isAwp ? 0.92f : 0.72f;
+            shoulderRatio = isAwp ? 0.90f : 0.72f;
             effectHash = HashWeaponSniper;
         }
         else if (typeLower.Contains("shotgun") || nameLower.Contains("nova") || nameLower.Contains("xm1014") ||
@@ -501,23 +763,12 @@ public sealed class GsiHapticsProcessor
             sharpness = 0.94f;
             freqHz = 58f;
             glideHz = -26f;
-            decayMs = 95f;
+            handDecayMs = 110f;
+            torsoDecayMs = 132f;
+            torsoSpread = 0.95f;
             wave = LH_WaveShape.Square;
             shoulderRatio = 0.85f;
             effectHash = HashWeaponShotgun;
-        }
-        else if (typeLower.Contains("rifle") || typeLower.Contains("machine gun"))
-        {
-            bool heavy = nameLower.Contains("ak47") || nameLower.Contains("negev") ||
-                         nameLower.Contains("m249") || nameLower.Contains("sg556");
-            handEnergy = heavy ? 0.86f : 0.74f;
-            sharpness = 0.91f;
-            freqHz = heavy ? 96f : 118f;
-            glideHz = -42f;
-            decayMs = heavy ? 56f : 46f;
-            wave = LH_WaveShape.Impulse;
-            shoulderRatio = heavy ? 0.65f : 0.52f;
-            effectHash = HashWeaponRifle;
         }
         else if (typeLower.Contains("submachine") || typeLower.Contains("smg"))
         {
@@ -525,10 +776,28 @@ public sealed class GsiHapticsProcessor
             sharpness = 0.87f;
             freqHz = 148f;
             glideHz = -45f;
-            decayMs = 34f;
+            handDecayMs = 62f;
+            torsoDecayMs = 80f;
+            torsoSpread = 0.46f;
             wave = LH_WaveShape.Impulse;
-            shoulderRatio = 0.30f;
+            shoulderRatio = 0.34f;
             effectHash = HashWeaponSmg;
+        }
+        else if (typeLower.Contains("rifle") || typeLower.Contains("machine gun"))
+        {
+            bool heavy = nameLower.Contains("ak47") || nameLower.Contains("negev") ||
+                         nameLower.Contains("m249") || nameLower.Contains("sg556") ||
+                         typeLower.Contains("machine gun");
+            handEnergy = heavy ? 0.86f : 0.74f;
+            sharpness = 0.91f;
+            freqHz = heavy ? 96f : 118f;
+            glideHz = -42f;
+            handDecayMs = heavy ? 82f : 72f;
+            torsoDecayMs = heavy ? 112f : 96f;
+            torsoSpread = heavy ? 0.72f : 0.58f;
+            wave = LH_WaveShape.Impulse;
+            shoulderRatio = heavy ? 0.65f : 0.52f;
+            effectHash = HashWeaponRifle;
         }
         else
         {
@@ -537,9 +806,11 @@ public sealed class GsiHapticsProcessor
             sharpness = heavyPistol ? 0.95f : 0.88f;
             freqHz = heavyPistol ? 86f : 165f;
             glideHz = heavyPistol ? -38f : -55f;
-            decayMs = heavyPistol ? 64f : 36f;
+            handDecayMs = heavyPistol ? 72f : 58f;
+            torsoDecayMs = heavyPistol ? 88f : 74f;
+            torsoSpread = 0.34f;
             wave = LH_WaveShape.Impulse;
-            shoulderRatio = 0f;
+            shoulderRatio = heavyPistol ? 0.50f : 0.28f;
             effectHash = HashWeaponPistol;
         }
 
@@ -556,35 +827,28 @@ public sealed class GsiHapticsProcessor
             sharpness: sharpness,
             baseFreqHz: freqHz,
             freqGlideHz: glideHz,
-            decayMs: decayMs,
+            decayMs: handDecayMs,
             waveShape: wave,
             effectHash: effectHash);
 
-        if (shoulderRatio > 0.05f)
-        {
-            var shoulderPkt = LH_EventPacket.CreateParametric(
-                LH_BusID.WeaponRecoil,
-                LH_ZoneHint.Torso,
-                LH_Flags.ActiveBraking | LH_Flags.SuppressEms,
-                ShoulderRightX, ShoulderRightY, ShoulderFrontZ,
-                spreadRadius: 0.45f,
-                energy: ScaleEnergy(handEnergy * shoulderRatio, _config.Multipliers.Recoil),
-                sharpness: Math.Clamp(sharpness * 0.80f, 0.35f, 0.85f),
-                baseFreqHz: Math.Clamp(freqHz * 0.78f, 28f, 180f),
-                freqGlideHz: glideHz * 0.6f,
-                decayMs: decayMs * 1.25f,
-                waveShape: LH_WaveShape.Sine,
-                effectHash: effectHash);
+        var shoulderPkt = LH_EventPacket.CreateParametric(
+            LH_BusID.WeaponRecoil,
+            LH_ZoneHint.Torso,
+            LH_Flags.ActiveBraking | LH_Flags.SuppressEms,
+            ShoulderRightX, ShoulderRightY, ShoulderFrontZ,
+            spreadRadius: torsoSpread,
+            energy: ScaleEnergy(handEnergy * shoulderRatio, _config.Multipliers.Recoil),
+            sharpness: Math.Clamp(sharpness * 0.80f, 0.35f, 0.85f),
+            baseFreqHz: Math.Clamp(freqHz * 0.78f, 28f, 180f),
+            freqGlideHz: glideHz * 0.6f,
+            decayMs: torsoDecayMs,
+            waveShape: LH_WaveShape.Sine,
+            effectHash: effectHash);
 
-            Span<LH_EventPacket> batch = stackalloc LH_EventPacket[2];
-            batch[0] = handPkt;
-            batch[1] = shoulderPkt;
-            _client.SendBatch(batch);
-        }
-        else
-        {
-            _client.Send(in handPkt);
-        }
+        Span<LH_EventPacket> batch = stackalloc LH_EventPacket[2];
+        batch[0] = handPkt;
+        batch[1] = shoulderPkt;
+        _client.SendBatch(batch);
 
         Log(ConsoleColor.Cyan, "SHOT", $"Weapon: {weaponName} ({weaponType}) | Ammo: {remainingAmmo} | E={scaledHandEnergy:F2}");
     }
@@ -593,34 +857,58 @@ public sealed class GsiHapticsProcessor
     {
         if (!_config.Effects.Damage) return;
 
-        float baseEnergy = Math.Clamp(dmg / 35.0f, 0.32f, 1.45f);
+        float baseEnergy = Math.Clamp(dmg / 35.0f, 0.32f, 1.35f);
         float scaledEnergy = ScaleEnergy(baseEnergy, _config.Multipliers.Damage);
         if (scaledEnergy <= 0.001f) return;
 
-        LH_EventPacket pkt;
         string surfaceLabel;
 
         if (helmetHit)
         {
-            // Helmet dink / head armor shatter: high-pitched crisp impact on Head with SuppressEms
+            // Helmet dink / shatter: Head cue + companion upper-chest collarbone cue (both SuppressEms)
             surfaceLabel = "HELMET";
-            pkt = LH_EventPacket.CreateParametric(
+            float headEnergy = ScaleEnergy(Math.Clamp(baseEnergy * 1.05f, 0.40f, 1.45f), _config.Multipliers.Damage);
+            var headPkt = LH_EventPacket.CreateParametric(
                 LH_BusID.CriticalImpact,
                 LH_ZoneHint.Head,
                 LH_Flags.ActiveBraking | LH_Flags.Headshot | LH_Flags.SuppressEms,
                 0.0f, HeadY, 0.82f,
                 spreadRadius: 0.65f,
-                energy: Math.Clamp(scaledEnergy * 1.05f, 0.40f, 1.60f),
+                energy: headEnergy,
                 sharpness: 0.88f,
                 baseFreqHz: 260f,
                 freqGlideHz: -95f,
-                decayMs: 55f,
+                decayMs: 95f,
                 waveShape: LH_WaveShape.Triangle,
                 effectHash: HashDamageHelmet);
+
+            float collarEnergy = ScaleEnergy(Math.Clamp(baseEnergy * 0.65f, 0.25f, 1.00f), _config.Multipliers.Damage);
+            var collarPkt = LH_EventPacket.CreateParametric(
+                LH_BusID.CriticalImpact,
+                LH_ZoneHint.Torso,
+                LH_Flags.ActiveBraking | LH_Flags.SuppressEms,
+                0.0f, 0.78f, 0.90f,
+                spreadRadius: 0.55f,
+                energy: collarEnergy,
+                sharpness: 0.75f,
+                baseFreqHz: 120f,
+                freqGlideHz: -30f,
+                decayMs: 115f,
+                waveShape: LH_WaveShape.Triangle,
+                effectHash: HashDamageHelmet);
+
+            Span<LH_EventPacket> batch = stackalloc LH_EventPacket[2];
+            batch[0] = headPkt;
+            batch[1] = collarPkt;
+            _client.SendBatch(batch);
+            Log(ConsoleColor.Red, "DAMAGE", $"-{dmg} HP | Surface: {surfaceLabel} | E={headPkt.energy:F2}");
+            return;
         }
-        else if (armorHit)
+
+        LH_EventPacket pkt;
+        if (armorHit)
         {
-            // Kevlar vest hit: higher frequency, shorter decay, wider spread, SuppressEms
+            // Kevlar vest hit: higher frequency, crisp spread, SuppressEms
             surfaceLabel = "ARMOR";
             pkt = LH_EventPacket.CreateParametric(
                 LH_BusID.CriticalImpact,
@@ -632,25 +920,27 @@ public sealed class GsiHapticsProcessor
                 sharpness: 0.68f,
                 baseFreqHz: 225f,
                 freqGlideHz: -75f,
-                decayMs: 45f,
+                decayMs: 110f,
                 waveShape: LH_WaveShape.Triangle,
                 effectHash: HashDamageArmor);
         }
         else
         {
-            // Direct body damage: sharp transient with ActiveBraking and optional PreferEms
+            // Direct body damage: sharp transient with ActiveBraking and strict SuppressEms (never shock torso)
             surfaceLabel = "BODY";
+            LH_Flags bodyFlags = LH_Flags.ActiveBraking | LH_Flags.SuppressEms |
+                                 (dmg >= 60 ? LH_Flags.BypassLimiter : LH_Flags.None);
             pkt = LH_EventPacket.CreateParametric(
                 LH_BusID.CriticalImpact,
                 LH_ZoneHint.Torso,
-                LH_Flags.ActiveBraking | ResolveEmsFlag(preferEms: true),
+                bodyFlags,
                 0.0f, 0.18f, 0.95f,
                 spreadRadius: 0.48f,
                 energy: scaledEnergy,
                 sharpness: 0.92f,
                 baseFreqHz: 135f,
                 freqGlideHz: -60f,
-                decayMs: 85f,
+                decayMs: 125f,
                 waveShape: LH_WaveShape.Impulse,
                 effectHash: HashDamageBody);
         }
@@ -667,7 +957,7 @@ public sealed class GsiHapticsProcessor
         float energy = ScaleEnergy(0.45f + 0.55f * norm, _config.Multipliers.Flashbang);
         if (energy <= 0.001f) return;
 
-        var pkt = LH_EventPacket.CreateParametric(
+        var headPkt = LH_EventPacket.CreateParametric(
             LH_BusID.CriticalImpact,
             LH_ZoneHint.Head,
             LH_Flags.Headshot | LH_Flags.SuppressEms,
@@ -681,8 +971,25 @@ public sealed class GsiHapticsProcessor
             waveShape: LH_WaveShape.Triangle,
             effectHash: HashFlashbang);
 
-        _client.Send(in pkt);
-        Log(ConsoleColor.Yellow, "FLASHBANG", $"Flash intensity {flashed}/255 | Head");
+        var chestWave = LH_EventPacket.CreateParametric(
+            LH_BusID.CriticalImpact,
+            LH_ZoneHint.Torso,
+            LH_Flags.SuppressEms,
+            0.0f, 0.35f, 0.85f,
+            spreadRadius: 1.15f,
+            energy: energy * 0.55f,
+            sharpness: 0.30f,
+            baseFreqHz: 95f,
+            freqGlideHz: -35f,
+            decayMs: 240f,
+            waveShape: LH_WaveShape.Triangle,
+            effectHash: HashFlashbang);
+
+        Span<LH_EventPacket> batch = stackalloc LH_EventPacket[2];
+        batch[0] = headPkt;
+        batch[1] = chestWave;
+        _client.SendBatch(batch);
+        Log(ConsoleColor.Yellow, "FLASHBANG", $"Flash intensity {flashed}/255 | Head + Torso");
     }
 
     private void EmitFire(int burning, bool entered)
@@ -696,18 +1003,19 @@ public sealed class GsiHapticsProcessor
         var pkt = LH_EventPacket.CreateParametric(
             LH_BusID.Environment,
             LH_ZoneHint.Torso,
-            LH_Flags.SuppressEms,
+            LH_Flags.SuppressEms | LH_Flags.ReplaceByHash,
             0.0f, -0.10f, 0.35f,
             spreadRadius: 1.65f,
             energy: energy,
-            sharpness: 0.35f,
+            sharpness: 0.20f,
             baseFreqHz: 155f,
             freqGlideHz: 20f,
-            decayMs: 180f,
+            decayMs: 380f,
             waveShape: LH_WaveShape.Noise,
             effectHash: HashFire);
 
         _client.Send(in pkt);
+        _fireSustainedActive = true;
         Log(ConsoleColor.DarkYellow, "FIRE", entered ? $"Entered flames ({burning}/255)" : $"Burning ({burning}/255)");
     }
 
@@ -722,18 +1030,19 @@ public sealed class GsiHapticsProcessor
         var pkt = LH_EventPacket.CreateParametric(
             LH_BusID.Environment,
             LH_ZoneHint.Torso,
-            LH_Flags.SuppressEms,
+            LH_Flags.SuppressEms | LH_Flags.ReplaceByHash,
             0.0f, 0.15f, 0.45f,
             spreadRadius: 1.85f,
             energy: energy,
-            sharpness: 0.15f,
+            sharpness: 0.20f,
             baseFreqHz: 55f,
             freqGlideHz: -5f,
-            decayMs: 220f,
-            waveShape: LH_WaveShape.Sine,
+            decayMs: 700f,
+            waveShape: LH_WaveShape.Triangle,
             effectHash: HashSmoke);
 
         _client.Send(in pkt);
+        _smokeSustainedActive = true;
         Log(ConsoleColor.Gray, "SMOKE", entered ? $"Entered smoke ({smoked}/255)" : $"In smoke ({smoked}/255)");
     }
 
@@ -817,14 +1126,14 @@ public sealed class GsiHapticsProcessor
         var pkt = LH_EventPacket.CreateParametric(
             LH_BusID.UiFeedback,
             LH_ZoneHint.HandRight,
-            LH_Flags.SuppressEms,
+            LH_Flags.ActiveBraking | LH_Flags.SuppressEms,
             HandRightX, HandRightY, HandRightZ,
             spreadRadius: 0.25f,
             energy: energy,
-            sharpness: 0.60f,
+            sharpness: 0.68f,
             baseFreqHz: planting ? 175f : 135f,
             freqGlideHz: planting ? 25f : -20f,
-            decayMs: isStart ? 45f : 28f,
+            decayMs: isStart ? 52f : 38f,
             waveShape: LH_WaveShape.Impulse,
             effectHash: HashBombAction);
 
@@ -845,14 +1154,14 @@ public sealed class GsiHapticsProcessor
         var pkt = LH_EventPacket.CreateParametric(
             LH_BusID.UiFeedback,
             LH_ZoneHint.HandRight,
-            LH_Flags.SuppressEms,
+            LH_Flags.ActiveBraking | LH_Flags.SuppressEms,
             HandRightX, HandRightY, HandRightZ,
             spreadRadius: 0.22f,
             energy: energy,
-            sharpness: 0.68f,
+            sharpness: 0.72f,
             baseFreqHz: isStart ? 155f : 210f,
             freqGlideHz: isStart ? -30f : 35f,
-            decayMs: isStart ? 35f : 30f,
+            decayMs: isStart ? 48f : 42f,
             waveShape: LH_WaveShape.Impulse,
             effectHash: HashReload);
 
@@ -915,30 +1224,31 @@ public sealed class GsiHapticsProcessor
         Log(ConsoleColor.White, "ROUND", $"Phase: {phase.ToUpperInvariant()}");
     }
 
-    private void EmitLowHealthHeartbeat(int health)
+    private void EmitLowHealthHeartbeat(int health, bool isPrimaryLub)
     {
         if (!_config.Effects.Heartbeat) return;
 
         float urgency = 1.0f - Math.Clamp(health / (float)Math.Max(1, _config.LowHealthThreshold), 0.0f, 1.0f);
-        float energy = ScaleEnergy(0.22f + 0.16f * urgency, _config.Multipliers.Heartbeat);
+        float lubBase = 0.28f + 0.18f * urgency;
+        float energy = ScaleEnergy(isPrimaryLub ? lubBase : lubBase * 0.68f, _config.Multipliers.Heartbeat);
         if (energy <= 0.001f) return;
 
         var pkt = LH_EventPacket.CreateParametric(
             LH_BusID.PlayerVitals,
             LH_ZoneHint.Torso,
             LH_Flags.SuppressEms,
-            -0.18f, 0.22f, 0.92f,
-            spreadRadius: 0.55f,
+            HeartX, HeartY, HeartZ,
+            spreadRadius: HeartSpread,
             energy: energy,
-            sharpness: 0.30f,
-            baseFreqHz: 48f,
-            freqGlideHz: -10f,
-            decayMs: 115f,
+            sharpness: isPrimaryLub ? 0.40f : 0.30f,
+            baseFreqHz: isPrimaryLub ? 54f : 44f,
+            freqGlideHz: isPrimaryLub ? -10f : -8f,
+            decayMs: isPrimaryLub ? 85f : 95f,
             waveShape: LH_WaveShape.Sine,
             effectHash: HashHeartbeat);
 
         _client.Send(in pkt);
-        Log(ConsoleColor.DarkMagenta, "HEARTBEAT", $"Low HP ({health} HP)");
+        Log(ConsoleColor.DarkMagenta, "HEARTBEAT", $"Low HP ({health} HP, {(isPrimaryLub ? "lub" : "dub")})");
     }
 
     private void EmitKillFeedback(bool isHeadshot, int roundKills)
@@ -958,7 +1268,7 @@ public sealed class GsiHapticsProcessor
             sharpness: isHeadshot ? 0.72f : 0.50f,
             baseFreqHz: isHeadshot ? 235f : 165f,
             freqGlideHz: isHeadshot ? 55f : 25f,
-            decayMs: isHeadshot ? 75f : 55f,
+            decayMs: isHeadshot ? 95f : 78f,
             waveShape: isHeadshot ? LH_WaveShape.Triangle : LH_WaveShape.Sine,
             effectHash: isHeadshot ? HashKillHeadshot : HashKill);
 
@@ -1000,12 +1310,6 @@ public sealed class GsiHapticsProcessor
     private LH_Flags ResolveEmsFlag(bool preferEms) =>
         (preferEms && _config.PreferEms) ? LH_Flags.PreferEms : LH_Flags.SuppressEms;
 
-    private static long ComputeHeartbeatIntervalMs(int health, int threshold)
-    {
-        float ratio = Math.Clamp(health / (float)Math.Max(1, threshold), 0.0f, 1.0f);
-        return (long)Math.Clamp(550f + ratio * 450f, 550f, 1000f);
-    }
-
     private void Log(ConsoleColor color, string tag, string msg)
     {
         if (!_verboseLog) return;
@@ -1019,6 +1323,20 @@ public sealed class GsiHapticsProcessor
         {
             Console.ForegroundColor = prev;
         }
+    }
+
+    private static string GetIdProperty(JsonElement element, string propertyName)
+    {
+        if (!element.TryGetProperty(propertyName, out JsonElement prop))
+            return string.Empty;
+
+        if (prop.ValueKind == JsonValueKind.String)
+            return prop.GetString() ?? string.Empty;
+
+        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt64(out long idVal))
+            return idVal.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        return string.Empty;
     }
 
     private static string GetStringProperty(JsonElement element, string propertyName)

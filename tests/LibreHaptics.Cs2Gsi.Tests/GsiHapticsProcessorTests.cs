@@ -7,29 +7,59 @@ public sealed class GsiHapticsProcessorTests
 {
     private sealed class RecordingSink : ILhPacketSink
     {
+        private readonly object _lock = new();
         public List<LH_EventPacket> Packets { get; } = new();
+        public List<uint> StoppedHashes { get; } = new();
         public string ActiveTransportLabel => "TEST";
 
         public bool Send(in LH_EventPacket packet)
         {
-            Packets.Add(packet);
+            lock (_lock)
+            {
+                Packets.Add(packet);
+            }
             return true;
         }
 
         public bool SendBatch(ReadOnlySpan<LH_EventPacket> packets)
         {
-            foreach (LH_EventPacket p in packets)
+            lock (_lock)
             {
-                Packets.Add(p);
+                foreach (LH_EventPacket p in packets)
+                {
+                    Packets.Add(p);
+                }
+            }
+            return true;
+        }
+
+        public bool SendStopByHash(uint effectHash)
+        {
+            lock (_lock)
+            {
+                StoppedHashes.Add(effectHash);
             }
             return true;
         }
 
         public List<LH_EventPacket> Drain()
         {
-            var copy = new List<LH_EventPacket>(Packets);
-            Packets.Clear();
-            return copy;
+            lock (_lock)
+            {
+                var copy = new List<LH_EventPacket>(Packets);
+                Packets.Clear();
+                return copy;
+            }
+        }
+
+        public List<uint> DrainStopped()
+        {
+            lock (_lock)
+            {
+                var copy = new List<uint>(StoppedHashes);
+                StoppedHashes.Clear();
+                return copy;
+            }
         }
     }
 
@@ -103,10 +133,9 @@ public sealed class GsiHapticsProcessorTests
         """, 1040);
 
         var pistolPkts = noEmsSink.Drain();
-        Assert.Single(pistolPkts);
-        Assert.Equal(LH_ZoneHint.HandRight, pistolPkts[0].zone_hint);
-        Assert.True((pistolPkts[0].flags & LH_Flags.SuppressEms) != 0);
-        Assert.True((pistolPkts[0].flags & LH_Flags.PreferEms) == 0);
+        Assert.Equal(2, pistolPkts.Count);
+        Assert.Contains(pistolPkts, p => p.zone_hint == LH_ZoneHint.HandRight && (p.flags & LH_Flags.SuppressEms) != 0 && (p.flags & LH_Flags.PreferEms) == 0);
+        Assert.Contains(pistolPkts, p => p.zone_hint == LH_ZoneHint.Torso && MathF.Abs(p.spread_radius - 0.34f) < 1e-4f && p.decay_ms >= 72f && (p.flags & LH_Flags.SuppressEms) != 0);
     }
 
     [Fact]
@@ -155,7 +184,7 @@ public sealed class GsiHapticsProcessorTests
         """, 1100);
         Assert.Empty(sink.Drain());
 
-        // Direct body hit (armor unchanged) -> PreferEms + lower freq
+        // Direct body hit (armor unchanged) -> SuppressEms (torso never uses PreferEms) + lower freq
         Feed(proc, """
         {
           "provider": { "steamid": "111" },
@@ -167,10 +196,12 @@ public sealed class GsiHapticsProcessorTests
         """, 1150);
         var bodyPkts = sink.Drain();
         Assert.Single(bodyPkts);
-        Assert.True((bodyPkts[0].flags & (LH_Flags.ActiveBraking | LH_Flags.PreferEms)) == (LH_Flags.ActiveBraking | LH_Flags.PreferEms));
+        Assert.True((bodyPkts[0].flags & (LH_Flags.ActiveBraking | LH_Flags.SuppressEms)) == (LH_Flags.ActiveBraking | LH_Flags.SuppressEms));
+        Assert.Equal(LH_Flags.None, bodyPkts[0].flags & LH_Flags.PreferEms);
+        Assert.True(bodyPkts[0].decay_ms >= 120f);
         Assert.True(bodyPkts[0].base_freq_hz < armorPkts[0].base_freq_hz);
 
-        // Helmet shatter / dink (helmet transitions true -> false with damage)
+        // Helmet shatter / dink (helmet transitions true -> false with damage) -> Head + Torso collarbone dual-layer
         Feed(proc, """
         {
           "provider": { "steamid": "111" },
@@ -181,9 +212,11 @@ public sealed class GsiHapticsProcessorTests
         }
         """, 1200);
         var helmetPkts = sink.Drain();
-        Assert.Single(helmetPkts);
+        Assert.Equal(2, helmetPkts.Count);
         Assert.Equal(LH_ZoneHint.Head, helmetPkts[0].zone_hint);
         Assert.True((helmetPkts[0].flags & (LH_Flags.Headshot | LH_Flags.SuppressEms)) == (LH_Flags.Headshot | LH_Flags.SuppressEms));
+        Assert.Equal(LH_ZoneHint.Torso, helmetPkts[1].zone_hint);
+        Assert.True((helmetPkts[1].flags & LH_Flags.SuppressEms) != 0);
     }
 
     [Fact]
@@ -378,5 +411,246 @@ public sealed class GsiHapticsProcessorTests
         Assert.Single(pkts);
         Assert.Equal(LH_BusID.Environment, pkts[0].bus_id);
         Assert.InRange(pkts[0].energy, 0.30f, 0.42f);
+    }
+
+    [Fact]
+    public void Reload_ViaWeaponState_PreservesAmmo_And_PlantDefuse_EmitsBombActionWithActiveBraking()
+    {
+        var sink = new RecordingSink();
+        using var proc = new GsiHapticsProcessor(sink, new Cs2Config(), verboseLog: false);
+
+        // Baseline: AK-47 with 20 bullets active
+        Feed(proc, """
+        {
+          "provider": { "steamid": "111" },
+          "round": { "phase": "live" },
+          "player": {
+            "steamid": "111", "activity": "playing",
+            "state": { "health": 100 },
+            "weapons": { "w0": { "name": "weapon_ak47", "type": "Rifle", "state": "active", "ammo_clip": 20 } }
+          }
+        }
+        """, 1000);
+        sink.Drain();
+
+        // Reload via weapons.*.state == "reloading" even while player.activity stays "playing"
+        Feed(proc, """
+        {
+          "provider": { "steamid": "111" },
+          "round": { "phase": "live" },
+          "player": {
+            "steamid": "111", "activity": "playing",
+            "state": { "health": 100 },
+            "weapons": { "w0": { "name": "weapon_ak47", "type": "Rifle", "state": "reloading", "ammo_clip": 20 } }
+          }
+        }
+        """, 1050);
+        var reloadStart = sink.Drain();
+        Assert.Contains(reloadStart, p => p.effect_hash == LH_IpcConstants.ComputeEffectHash("Cs2Reload") && (p.flags & LH_Flags.ActiveBraking) != 0);
+
+        // Finish reload to 30 bullets -> emits reload completion, NO false weapon recoil
+        Feed(proc, """
+        {
+          "provider": { "steamid": "111" },
+          "round": { "phase": "live" },
+          "player": {
+            "steamid": "111", "activity": "playing",
+            "state": { "health": 100 },
+            "weapons": { "w0": { "name": "weapon_ak47", "type": "Rifle", "state": "active", "ammo_clip": 30 } }
+          }
+        }
+        """, 2000);
+        var reloadDone = sink.Drain();
+        Assert.Single(reloadDone);
+        Assert.Equal(LH_IpcConstants.ComputeEffectHash("Cs2Reload"), reloadDone[0].effect_hash);
+
+        // Very next shot (30 -> 29) MUST fire recoil immediately because _activeWeapon/_prevAmmo were preserved
+        Feed(proc, """
+        {
+          "provider": { "steamid": "111" },
+          "round": { "phase": "live" },
+          "player": {
+            "steamid": "111", "activity": "playing",
+            "state": { "health": 100 },
+            "weapons": { "w0": { "name": "weapon_ak47", "type": "Rifle", "state": "active", "ammo_clip": 29 } }
+          }
+        }
+        """, 2100);
+        Assert.Contains(sink.Drain(), p => p.bus_id == LH_BusID.WeaponRecoil);
+
+        // Planting detected via round.bomb == "planting" (NOT Cs2BombPlanted!)
+        Feed(proc, """
+        {
+          "provider": { "steamid": "111" },
+          "round": { "phase": "live", "bomb": "planting" },
+          "player": {
+            "steamid": "111", "activity": "playing",
+            "state": { "health": 100 },
+            "weapons": { "w0": { "name": "weapon_c4", "type": "C4", "state": "planting" } }
+          }
+        }
+        """, 3000);
+        var plantPkts = sink.Drain();
+        Assert.Single(plantPkts);
+        Assert.Equal(LH_IpcConstants.ComputeEffectHash("Cs2BombAction"), plantPkts[0].effect_hash);
+        Assert.True((plantPkts[0].flags & LH_Flags.ActiveBraking) != 0);
+
+        // Defusing detected via root bomb.state == "defusing"
+        Feed(proc, """
+        {
+          "provider": { "steamid": "111" },
+          "round": { "phase": "live", "bomb": "defusing" },
+          "bomb": { "state": "defusing", "player": "111" },
+          "player": {
+            "steamid": "111", "activity": "playing",
+            "state": { "health": 100 },
+            "weapons": { "w0": { "name": "weapon_ak47", "type": "Rifle", "state": "active", "ammo_clip": 29 } }
+          }
+        }
+        """, 3500);
+        var defusePkts = sink.Drain();
+        Assert.Contains(defusePkts, p => p.effect_hash == LH_IpcConstants.ComputeEffectHash("Cs2BombAction") && (p.flags & LH_Flags.ActiveBraking) != 0);
+    }
+
+    [Fact]
+    public void LowHealthHeartbeat_EmitsCanonicalLubDubDuringIdle_AndStopsCleanlyOnHealAndDispose()
+    {
+        var sink = new RecordingSink();
+        using (var proc = new GsiHapticsProcessor(sink, new Cs2Config { LowHealthThreshold = 25 }, verboseLog: false, enableBackgroundTimer: true))
+        {
+            long now = Environment.TickCount64;
+            Feed(proc, """
+            {
+              "provider": { "steamid": "111" },
+              "player": { "steamid": "111", "activity": "playing", "state": { "health": 15 } }
+            }
+            """, now);
+            var first = sink.Drain();
+            Assert.Single(first);
+            Assert.Equal(LH_BusID.PlayerVitals, first[0].bus_id);
+            Assert.Equal(-0.30f, first[0].entry_pos_x, 4);
+            Assert.Equal(0.65f, first[0].entry_pos_y, 4);
+            Assert.Equal(0.95f, first[0].entry_pos_z, 4);
+            Assert.Equal(0.42f, first[0].spread_radius, 4);
+            Assert.Equal(LH_WaveShape.Sine, first[0].wave_shape);
+
+            // Background timer continues lub-dub during idle HTTP gaps (~1s)
+            Thread.Sleep(950);
+            var idleBeats = sink.Drain();
+            Assert.True(idleBeats.Count >= 2, $"Expected >=2 lub-dub beats during 950 ms idle, got {idleBeats.Count}");
+            Assert.Contains(idleBeats, p => MathF.Abs(p.decay_ms - 85f) < 1f || MathF.Abs(p.decay_ms - 95f) < 1f);
+
+            // Healing above threshold stops timer cleanly
+            Feed(proc, """
+            {
+              "provider": { "steamid": "111" },
+              "player": { "steamid": "111", "activity": "playing", "state": { "health": 80 } }
+            }
+            """, Environment.TickCount64);
+            sink.Drain();
+            Thread.Sleep(450);
+            Assert.Empty(sink.Drain());
+        }
+    }
+
+    [Fact]
+    public void WeaponClasses_DifferentiateSpreadDecayAndPistolShoulder_And_AvoidFalseHeadshotAndUseWave6Sustained()
+    {
+        var sink = new RecordingSink();
+        using var proc = new GsiHapticsProcessor(sink, new Cs2Config(), verboseLog: false);
+
+        (string Name, string Type, float ExpectedSpread, float MinTorsoDecay, float MinShoulder)[] cases =
+        {
+            ("weapon_glock", "Pistol", 0.34f, 72f, 0.25f),
+            ("weapon_mp9", "Submachine Gun", 0.46f, 78f, 0.30f),
+            ("weapon_m4a1", "Rifle", 0.58f, 92f, 0.48f),
+            ("weapon_ak47", "Rifle", 0.72f, 108f, 0.60f),
+            ("weapon_nova", "Shotgun", 0.95f, 125f, 0.80f),
+            ("weapon_awp", "SniperRifle", 1.05f, 140f, 0.85f)
+        };
+
+        long t = 1000;
+        foreach (var c in cases)
+        {
+            Feed(proc, $$"""
+            {
+              "provider": { "steamid": "1" },
+              "player": {
+                "steamid": "1", "activity": "playing",
+                "state": { "health": 100, "armor": 100, "helmet": true },
+                "weapons": { "w0": { "name": "{{c.Name}}", "type": "{{c.Type}}", "state": "active", "ammo_clip": 10 } }
+              }
+            }
+            """, t);
+            t += 40;
+            sink.Drain();
+
+            Feed(proc, $$"""
+            {
+              "provider": { "steamid": "1" },
+              "player": {
+                "steamid": "1", "activity": "playing",
+                "state": { "health": 100, "armor": 100, "helmet": true },
+                "weapons": { "w0": { "name": "{{c.Name}}", "type": "{{c.Type}}", "state": "active", "ammo_clip": 9 } }
+              }
+            }
+            """, t);
+            t += 40;
+
+            var shot = sink.Drain();
+            Assert.Equal(2, shot.Count);
+            LH_EventPacket hand = shot[0];
+            LH_EventPacket torso = shot[1];
+            Assert.Equal(c.ExpectedSpread, torso.spread_radius, 4);
+            Assert.True(torso.decay_ms >= c.MinTorsoDecay, $"{c.Name} torso decay {torso.decay_ms} < {c.MinTorsoDecay}");
+            Assert.True(torso.energy >= hand.energy * (c.MinShoulder - 0.05f));
+        }
+
+        // Intact helmet + 55 dmg body shot must NOT false-trigger Headshot; Flashbang emits Head + Torso
+        Feed(proc, """{"provider":{"steamid":"1"},"player":{"steamid":"1","activity":"playing","state":{"health":45,"armor":85,"helmet":true,"flashed":220,"burning":200,"smoked":180}}}""", t += 50);
+        var hitAndEnv = sink.Drain();
+        Assert.DoesNotContain(hitAndEnv, p => (p.flags & LH_Flags.Headshot) != 0 && p.effect_hash == LH_IpcConstants.ComputeEffectHash("Cs2DamageHelmet"));
+        Assert.Contains(hitAndEnv, p => p.effect_hash == LH_IpcConstants.ComputeEffectHash("Cs2DamageArmor") && p.decay_ms >= 105f);
+        Assert.Contains(hitAndEnv, p => p.effect_hash == LH_IpcConstants.ComputeEffectHash("Cs2Flashbang") && p.zone_hint == LH_ZoneHint.Head);
+        Assert.Contains(hitAndEnv, p => p.effect_hash == LH_IpcConstants.ComputeEffectHash("Cs2Flashbang") && p.zone_hint == LH_ZoneHint.Torso);
+
+        LH_EventPacket firePkt = hitAndEnv.Single(p => p.effect_hash == LH_IpcConstants.ComputeEffectHash("Cs2Fire"));
+        Assert.Equal(LH_Flags.SuppressEms | LH_Flags.ReplaceByHash, firePkt.flags);
+        Assert.Equal(0.20f, firePkt.attack_sharpness, 4);
+        Assert.Equal(LH_WaveShape.Noise, firePkt.wave_shape);
+
+        LH_EventPacket smokePkt = hitAndEnv.Single(p => p.effect_hash == LH_IpcConstants.ComputeEffectHash("Cs2Smoke"));
+        Assert.Equal(LH_Flags.SuppressEms | LH_Flags.ReplaceByHash, smokePkt.flags);
+        Assert.Equal(0.20f, smokePkt.attack_sharpness, 4);
+        Assert.Equal(LH_WaveShape.Triangle, smokePkt.wave_shape);
+
+        // Exiting burning & smoke emits explicit StopByHash
+        sink.DrainStopped();
+        Feed(proc, """{"provider":{"steamid":"1"},"player":{"steamid":"1","activity":"playing","state":{"health":45,"armor":85,"helmet":true,"flashed":0,"burning":0,"smoked":0}}}""", t += 100);
+        var stopped = sink.DrainStopped();
+        Assert.Contains(LH_IpcConstants.ComputeEffectHash("Cs2Fire"), stopped);
+        Assert.Contains(LH_IpcConstants.ComputeEffectHash("Cs2Smoke"), stopped);
+    }
+
+    [Fact]
+    public void HelmetDamage_ScalesProportionallyWithLowGlobalIntensity()
+    {
+        var sink = new RecordingSink();
+        var cfg = new Cs2Config { GlobalIntensity = 0.2f };
+        using var proc = new GsiHapticsProcessor(sink, cfg, verboseLog: false);
+
+        Feed(proc, """{"provider":{"steamid":"1"},"player":{"steamid":"1","activity":"playing","state":{"health":100,"armor":100,"helmet":true}}}""", 1000);
+        sink.Drain();
+
+        Feed(proc, """{"provider":{"steamid":"1"},"player":{"steamid":"1","activity":"playing","state":{"health":80,"armor":90,"helmet":false}}}""", 1050);
+        var pkts = sink.Drain();
+        Assert.Equal(2, pkts.Count);
+
+        LH_EventPacket head = pkts[0];
+        LH_EventPacket collar = pkts[1];
+        Assert.Equal(LH_ZoneHint.Head, head.zone_hint);
+        Assert.Equal(LH_ZoneHint.Torso, collar.zone_hint);
+        Assert.True(head.energy < 0.30f, $"Low GlobalIntensity head energy {head.energy} should not hit 0.40 floor");
+        Assert.True(collar.energy < 0.20f, $"Low GlobalIntensity collar energy {collar.energy} should not hit 0.25 floor");
     }
 }

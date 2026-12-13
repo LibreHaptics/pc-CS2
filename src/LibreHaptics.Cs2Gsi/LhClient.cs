@@ -221,6 +221,18 @@ public struct LH_EventPacket
         return buffer;
     }
 
+    /// <summary>
+    /// Creates a 64-byte ABI v1.1 Control frame stopping active sustained voices matching <paramref name="effectHash"/>.
+    /// </summary>
+    public static byte[] CreateStopByHashControlBytes(uint effectHash)
+    {
+        byte[] buffer = new byte[PacketSizeBytes];
+        buffer[0x0D] = (byte)LH_PayloadType.Control;
+        buffer[0x24] = (byte)LH_ControlOp.StopByHash;
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(0x3C, 4), effectHash);
+        return buffer;
+    }
+
     private static float Sanitize(float v, float fallback) => float.IsFinite(v) ? v : fallback;
 }
 
@@ -247,6 +259,7 @@ public interface ILhPacketSink
     string ActiveTransportLabel { get; }
     bool Send(in LH_EventPacket packet);
     bool SendBatch(ReadOnlySpan<LH_EventPacket> packets);
+    bool SendStopByHash(uint effectHash);
 }
 
 /// <summary>
@@ -256,6 +269,7 @@ public interface ILhPacketSink
 /// </summary>
 public sealed class LhClient : ILhPacketSink, IDisposable
 {
+    private readonly object _sendLock = new();
     private readonly long _shmRetryIntervalMs;
     private readonly long _shmInodeCheckIntervalMs;
     private readonly string _udpHost;
@@ -277,14 +291,29 @@ public sealed class LhClient : ILhPacketSink, IDisposable
     private byte[] _udpScratch = new byte[LH_EventPacket.PacketSizeBytes * 8];
 
     private uint _sequence;
+    private string? _activeGameId;
+    private bool _suppressTransportChangedReannounce;
     private bool _disposed;
+    private long _packetsSent;
+    private long _sendErrors;
+    private long _shmReconnectCount;
 
-    public bool IsUsingSharedMemory => _accessor != null;
+    public bool IsUsingSharedMemory
+    {
+        get
+        {
+            lock (_sendLock)
+            {
+                return _accessor != null;
+            }
+        }
+    }
+
     public string UdpHost => _udpHost;
     public int UdpPort => _udpPort;
-    public long PacketsSent { get; private set; }
-    public long SendErrors { get; private set; }
-    public long ShmReconnectCount { get; private set; }
+    public long PacketsSent => Interlocked.Read(ref _packetsSent);
+    public long SendErrors => Interlocked.Read(ref _sendErrors);
+    public long ShmReconnectCount => Interlocked.Read(ref _shmReconnectCount);
 
     public string ActiveTransportLabel =>
         IsUsingSharedMemory ? "SHM (128 KB)" : $"UDP ({_udpHost}:{_udpPort})";
@@ -337,7 +366,13 @@ public sealed class LhClient : ILhPacketSink, IDisposable
         _lastNotifiedTransportLabel = ActiveTransportLabel;
     }
 
-    public bool TryConnectSharedMemory() => TryConnectSharedMemory(notifyOnChange: true);
+    public bool TryConnectSharedMemory()
+    {
+        lock (_sendLock)
+        {
+            return TryConnectSharedMemory(notifyOnChange: true);
+        }
+    }
 
     private bool TryConnectSharedMemory(bool notifyOnChange)
     {
@@ -443,12 +478,41 @@ public sealed class LhClient : ILhPacketSink, IDisposable
     /// </summary>
     public bool SendSetActiveGame(string gameId)
     {
-        if (_disposed || string.IsNullOrWhiteSpace(gameId))
+        if (string.IsNullOrWhiteSpace(gameId))
             return false;
 
-        byte[] controlBytes = LH_EventPacket.CreateSetActiveGameControlBytes(gameId);
+        string trimmed = gameId.Trim();
+        byte[] controlBytes = LH_EventPacket.CreateSetActiveGameControlBytes(trimmed);
         LH_EventPacket controlPacket = ReadPacketLittleEndian(controlBytes);
-        return Send(in controlPacket);
+
+        lock (_sendLock)
+        {
+            if (_disposed)
+                return false;
+
+            _activeGameId = trimmed;
+            return Send(in controlPacket);
+        }
+    }
+
+    /// <summary>
+    /// Stops active sustained voices matching <paramref name="effectHash"/> via ABI v1.1 Control.StopByHash.
+    /// </summary>
+    public bool SendStopByHash(uint effectHash)
+    {
+        if (effectHash == 0u)
+            return false;
+
+        byte[] controlBytes = LH_EventPacket.CreateStopByHashControlBytes(effectHash);
+        LH_EventPacket controlPacket = ReadPacketLittleEndian(controlBytes);
+
+        lock (_sendLock)
+        {
+            if (_disposed)
+                return false;
+
+            return Send(in controlPacket);
+        }
     }
 
     public bool Send(in LH_EventPacket packet)
@@ -459,83 +523,90 @@ public sealed class LhClient : ILhPacketSink, IDisposable
 
     public bool SendBatch(ReadOnlySpan<LH_EventPacket> packets)
     {
-        if (_disposed || packets.IsEmpty) return false;
+        if (packets.IsEmpty) return false;
 
-        long now = Environment.TickCount64;
-
-        // Detect POSIX SHM file unlink or inode replacement (e.g., LibreHaptics Player restarted)
-        if (_accessor != null && _attachedShmFilePath != null &&
-            (now - _lastInodeCheckMs) >= _shmInodeCheckIntervalMs)
+        lock (_sendLock)
         {
-            _lastInodeCheckMs = now;
-            if (HasBackingShmFileChanged())
-            {
-                CleanupSharedMemory();
-                if (TryConnectSharedMemory(notifyOnChange: false))
-                {
-                    ShmReconnectCount++;
-                    string label = ActiveTransportLabel;
-                    _lastNotifiedTransportLabel = label;
-                    TransportChanged?.Invoke(label, label, "Reattached to recreated Linux SHM inode");
-                }
-                else
-                {
-                    NotifyTransportChangeIfNeeded("SHM segment closed or replaced; falling back to UDP");
-                }
-            }
-        }
+            if (_disposed) return false;
 
-        if (!_forceUdpOnly && _accessor == null)
-        {
-            if (now - _lastShmAttemptMs >= _shmRetryIntervalMs)
-            {
-                TryConnectSharedMemory(notifyOnChange: true);
-            }
-        }
+            long now = Environment.TickCount64;
 
-        if (_accessor != null)
-        {
-            try
+            // Detect POSIX SHM file unlink or inode replacement (e.g., LibreHaptics Player restarted)
+            if (_accessor != null && _attachedShmFilePath != null &&
+                (now - _lastInodeCheckMs) >= _shmInodeCheckIntervalMs)
             {
-                for (int i = 0; i < packets.Length; i++)
+                _lastInodeCheckMs = now;
+                if (HasBackingShmFileChanged())
                 {
-                    LH_EventPacket copy = packets[i];
-                    if (copy.sequence_id == 0)
+                    CleanupSharedMemory();
+                    if (TryConnectSharedMemory(notifyOnChange: false))
                     {
-                        copy.sequence_id = ++_sequence;
+                        Interlocked.Increment(ref _shmReconnectCount);
+                        string label = ActiveTransportLabel;
+                        _lastNotifiedTransportLabel = label;
+                        TransportChanged?.Invoke(label, label, "Reattached to recreated Linux SHM inode");
+                        ReannounceActiveGameIfNeeded();
                     }
-
-                    if (!WritePacketShmSpsc(in copy))
+                    else
                     {
-                        CleanupSharedMemory();
-                        // Attempt an immediate reattach in case Player already recreated the segment
-                        if (TryConnectSharedMemory(notifyOnChange: false) && WritePacketShmSpsc(in copy))
+                        NotifyTransportChangeIfNeeded("SHM segment closed or replaced; falling back to UDP");
+                    }
+                }
+            }
+
+            if (!_forceUdpOnly && _accessor == null)
+            {
+                if (now - _lastShmAttemptMs >= _shmRetryIntervalMs)
+                {
+                    TryConnectSharedMemory(notifyOnChange: true);
+                }
+            }
+
+            if (_accessor != null)
+            {
+                try
+                {
+                    for (int i = 0; i < packets.Length; i++)
+                    {
+                        LH_EventPacket copy = packets[i];
+                        if (copy.payload_type != LH_PayloadType.Control && copy.sequence_id == 0)
                         {
-                            ShmReconnectCount++;
-                            string label = ActiveTransportLabel;
-                            _lastNotifiedTransportLabel = label;
-                            TransportChanged?.Invoke(label, label, "Reattached to refreshed SHM segment");
-                            PacketsSent++;
-                            continue;
+                            copy.sequence_id = ++_sequence;
                         }
 
-                        NotifyTransportChangeIfNeeded("SHM magic invalidated; falling back to UDP");
-                        return SendBatchUdp(packets.Slice(i));
+                        if (!WritePacketShmSpsc(in copy))
+                        {
+                            CleanupSharedMemory();
+                            // Attempt an immediate reattach in case Player already recreated the segment
+                            if (TryConnectSharedMemory(notifyOnChange: false) && WritePacketShmSpsc(in copy))
+                            {
+                                Interlocked.Increment(ref _shmReconnectCount);
+                                string label = ActiveTransportLabel;
+                                _lastNotifiedTransportLabel = label;
+                                TransportChanged?.Invoke(label, label, "Reattached to refreshed SHM segment");
+                                ReannounceActiveGameIfNeeded();
+                                Interlocked.Increment(ref _packetsSent);
+                                continue;
+                            }
+
+                            NotifyTransportChangeIfNeeded("SHM magic invalidated; falling back to UDP");
+                            return SendBatchUdp(packets.Slice(i));
+                        }
+
+                        Interlocked.Increment(ref _packetsSent);
                     }
 
-                    PacketsSent++;
+                    return true;
                 }
+                catch
+                {
+                    CleanupSharedMemory();
+                    NotifyTransportChangeIfNeeded("SHM write failed; falling back to UDP");
+                }
+            }
 
-                return true;
-            }
-            catch
-            {
-                CleanupSharedMemory();
-                NotifyTransportChangeIfNeeded("SHM write failed; falling back to UDP");
-            }
+            return SendBatchUdp(packets);
         }
-
-        return SendBatchUdp(packets);
     }
 
     private bool HasBackingShmFileChanged()
@@ -567,13 +638,33 @@ public sealed class LhClient : ILhPacketSink, IDisposable
         string prev = _lastNotifiedTransportLabel;
         _lastNotifiedTransportLabel = current;
         TransportChanged?.Invoke(prev, current, reason);
+        ReannounceActiveGameIfNeeded();
+    }
+
+    private void ReannounceActiveGameIfNeeded()
+    {
+        string? gameId = _activeGameId;
+        if (_disposed || _suppressTransportChangedReannounce || string.IsNullOrWhiteSpace(gameId))
+            return;
+
+        _suppressTransportChangedReannounce = true;
+        try
+        {
+            byte[] controlBytes = LH_EventPacket.CreateSetActiveGameControlBytes(gameId);
+            LH_EventPacket controlPacket = ReadPacketLittleEndian(controlBytes);
+            Send(in controlPacket);
+        }
+        finally
+        {
+            _suppressTransportChangedReannounce = false;
+        }
     }
 
     private bool SendBatchUdp(ReadOnlySpan<LH_EventPacket> packets)
     {
         if (!EnsureUdpSocket() || _udpClient == null || _udpEndPoint == null)
         {
-            SendErrors++;
+            Interlocked.Increment(ref _sendErrors);
             return false;
         }
 
@@ -586,7 +677,7 @@ public sealed class LhClient : ILhPacketSink, IDisposable
         for (int i = 0; i < packets.Length; i++)
         {
             LH_EventPacket copy = packets[i];
-            if (copy.sequence_id == 0)
+            if (copy.payload_type != LH_PayloadType.Control && copy.sequence_id == 0)
             {
                 copy.sequence_id = ++_sequence;
             }
@@ -598,16 +689,16 @@ public sealed class LhClient : ILhPacketSink, IDisposable
             int sent = _udpClient.Send(_udpScratch, totalBytes, _udpEndPoint);
             if (sent == totalBytes)
             {
-                PacketsSent += packets.Length;
+                Interlocked.Add(ref _packetsSent, packets.Length);
                 return true;
             }
-            SendErrors++;
+            Interlocked.Increment(ref _sendErrors);
             return false;
         }
         catch (SocketException)
         {
             // Isolate socket errors (e.g. EWOULDBLOCK or no active UDP listener)
-            SendErrors++;
+            Interlocked.Increment(ref _sendErrors);
             return false;
         }
         catch (ObjectDisposedException)
@@ -767,10 +858,13 @@ public sealed class LhClient : ILhPacketSink, IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        CleanupSharedMemory();
-        CleanupUdp();
+        lock (_sendLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            CleanupSharedMemory();
+            CleanupUdp();
+        }
     }
 
     internal readonly record struct PosixFileId(uint DevMajor, uint DevMinor, ulong Inode);

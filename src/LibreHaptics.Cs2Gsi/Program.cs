@@ -95,6 +95,42 @@ internal sealed class Program
             return RunUninstallCfg(cli.Cs2Dir);
         }
 
+        if (cli.InstallAutostart)
+        {
+            AutostartOperationResult res = AutostartManager.InstallAutostart(customConfigPath: cli.ConfigPath);
+            if (!res.Success)
+            {
+                Console.Error.WriteLine($"[ERROR] {res.Message}");
+                return 1;
+            }
+            Console.WriteLine($"[OK] {res.Message}");
+            Console.WriteLine($"     Location: {res.Location}");
+            return 0;
+        }
+
+        if (cli.UninstallAutostart)
+        {
+            AutostartOperationResult res = AutostartManager.UninstallAutostart();
+            if (!res.Success)
+            {
+                Console.Error.WriteLine($"[ERROR] {res.Message}");
+                return 1;
+            }
+            Console.WriteLine($"[OK] {res.Message}");
+            return 0;
+        }
+
+        if (cli.PrintSteamLaunchOptions)
+        {
+            string exePath = AutostartManager.ResolveExecutablePath()
+                ?? (OperatingSystem.IsWindows() ? @"C:\Path\To\LibreHaptics.Cs2Gsi.exe" : "/path/to/LibreHaptics.Cs2Gsi");
+            string launchLine = AutostartManager.BuildSteamLaunchOptions(exePath, cli.ConfigPath);
+            Console.WriteLine("Paste this into Steam -> Counter-Strike 2 -> Properties -> Launch Options:");
+            Console.WriteLine();
+            Console.WriteLine(launchLine);
+            return 0;
+        }
+
         return await RunServerAsync(config, configPath, loadedFromDisk).ConfigureAwait(false);
     }
 
@@ -187,7 +223,7 @@ internal sealed class Program
             Console.WriteLine($"[LibreHaptics] Transport switch: {prev} -> {curr} ({reason})");
         };
 
-        var processor = new GsiHapticsProcessor(client, config);
+        using var processor = new GsiHapticsProcessor(client, config, enableBackgroundTimer: true);
         var serverOptions = new GsiHttpServerOptions
         {
             BindHost = config.GsiHost,
@@ -208,6 +244,9 @@ internal sealed class Program
                 }
             });
 
+        // Announce active game ID to LibreHaptics Player before accepting GSI HTTP traffic
+        client.SendSetActiveGame(ModGameId);
+
         try
         {
             server.Start();
@@ -217,9 +256,6 @@ internal sealed class Program
             Console.Error.WriteLine($"[ERROR] Could not start GSI HTTP server on {config.GetGsiUri()}: {ex.Message}");
             return 1;
         }
-
-        // Announce active game ID to LibreHaptics Player (no-op if Player is not running yet)
-        client.SendSetActiveGame(ModGameId);
 
         Console.WriteLine($"[GSI Server] Listening on {server.BoundUrl} (POST only, max {GsiHttpServerOptions.DefaultMaxBodyBytes / 1024} KB)");
         Console.WriteLine($"[LibreHaptics] Active transport: {client.ActiveTransportLabel} (Dual-Transport: SHM 128 KB + UDP {client.UdpHost}:{client.UdpPort})");
@@ -366,6 +402,15 @@ internal sealed class Program
                 case "--uninstall-cfg":
                     opts.UninstallCfg = true;
                     break;
+                case "--install-autostart":
+                    opts.InstallAutostart = true;
+                    break;
+                case "--uninstall-autostart":
+                    opts.UninstallAutostart = true;
+                    break;
+                case "--steam-launch-options":
+                    opts.PrintSteamLaunchOptions = true;
+                    break;
                 case "--udp-only":
                     opts.ForceUdpOnly = true;
                     break;
@@ -436,6 +481,9 @@ internal sealed class Program
         Console.WriteLine("Setup commands:");
         Console.WriteLine("  --install-cfg              Auto-detect CS2 and install gamestate_integration_librehaptics.cfg");
         Console.WriteLine("  --uninstall-cfg            Remove gamestate_integration_librehaptics.cfg from CS2");
+        Console.WriteLine("  --install-autostart        Register automatic background startup on OS login (systemd/XDG or Windows Run)");
+        Console.WriteLine("  --uninstall-autostart      Remove automatic background startup registration");
+        Console.WriteLine("  --steam-launch-options     Print ready-to-paste Steam Launch Options to auto-start with CS2");
         Console.WriteLine("  --cs2-dir <path>           Manually specify the Counter-Strike Global Offensive folder");
         Console.WriteLine("  --init-config              Generate a default JSON config file at the standard config path");
         Console.WriteLine("  --config <path>            Load or initialize config from a custom JSON file path");
@@ -511,7 +559,7 @@ internal sealed class Program
 
             using (var udpClient = new LhClient("127.0.0.1", rxPort, forceUdpOnly: true))
             {
-                var proc = new GsiHapticsProcessor(udpClient, verboseLog: false);
+                using var proc = new GsiHapticsProcessor(udpClient, verboseLog: false);
 
                 static List<LH_EventPacket> ReceiveAll(UdpClient sock, int minExpected = 0, int waitMs = 150)
                 {
@@ -736,6 +784,9 @@ internal sealed class Program
         public bool InitConfig { get; set; }
         public bool InstallCfg { get; set; }
         public bool UninstallCfg { get; set; }
+        public bool InstallAutostart { get; set; }
+        public bool UninstallAutostart { get; set; }
+        public bool PrintSteamLaunchOptions { get; set; }
         public bool ForceUdpOnly { get; set; }
         public bool AllowNonLoopback { get; set; }
         public bool DisableAuth { get; set; }
