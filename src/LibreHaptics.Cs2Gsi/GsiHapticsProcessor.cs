@@ -1216,7 +1216,7 @@ public sealed class GsiHapticsProcessor : IDisposable
             sharpness: 0.35f,
             baseFreqHz: isLive ? 130f : 85f,
             freqGlideHz: isLive ? 40f : -20f,
-            decayMs: 90f,
+            decayMs: 95f,
             waveShape: LH_WaveShape.Sine,
             effectHash: HashRoundPhase);
 

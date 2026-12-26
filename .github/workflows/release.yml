@@ -164,7 +164,7 @@ jobs:
 
       - name: Generate AI release notes
         id: ai_changelog
-        uses: LibreHaptics/.github/actions/ai-changelog@main
+        uses: LibreHaptics/.github/actions/ai-changelog@3136f09fe76f9271ba771c1548a2633c2b737b01 # main
         with:
           tag: ${{ steps.prep.outputs.tag }}
           openrouter_api_key: ${{ secrets.OPENROUTER_FREE_GEMMA || secrets.OPENROUTER_API_KEY }}
