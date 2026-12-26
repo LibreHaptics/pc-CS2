@@ -237,9 +237,20 @@ public sealed class LhClientTests
 
     private static void ClearShmMagic(string path)
     {
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
         fs.Seek(4, SeekOrigin.Begin);
         fs.Write(new byte[4], 0, 4);
+        fs.Flush(flushToDisk: false);
+    }
+
+    private static void WriteRingHeadAndTail(string path, uint head, uint tail)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        byte[] buf = new byte[8];
+        BitConverter.TryWriteBytes(buf.AsSpan(0, 4), head);
+        BitConverter.TryWriteBytes(buf.AsSpan(4, 4), tail);
+        fs.Seek(8, SeekOrigin.Begin);
+        fs.Write(buf, 0, buf.Length);
         fs.Flush(flushToDisk: false);
     }
 
@@ -264,9 +275,9 @@ public sealed class LhClientTests
         return received;
     }
 
-    private static void CreateMockShm(string path)
+    private static void CreateMockShm(string path, uint ringCapacity = LH_IpcConstants.DefaultRingCapacity)
     {
-        using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+        using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
         fs.SetLength(LH_IpcConstants.TotalMemorySize);
         using var mmf = MemoryMappedFile.CreateFromFile(
             fs, null, LH_IpcConstants.TotalMemorySize,
@@ -278,14 +289,14 @@ public sealed class LhClientTests
             magic_signature = LH_IpcConstants.MagicSignature,
             ring_head = 0,
             ring_tail = 0,
-            ring_capacity = LH_IpcConstants.DefaultRingCapacity
+            ring_capacity = ringCapacity
         };
         acc.Write(0, ref hdr);
     }
 
     private static uint ReadRingHead(string path)
     {
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         byte[] headerBytes = new byte[16];
         int read = fs.Read(headerBytes, 0, headerBytes.Length);
         Assert.Equal(16, read);
@@ -324,5 +335,95 @@ public sealed class LhClientTests
         Assert.Equal(0, client.SendErrors);
         int received = ReceiveUdpPacketCount(udpRx, expectedCount: workers * perWorker, timeoutMs: 1000);
         Assert.Equal(workers * perWorker, received);
+    }
+
+    [Fact]
+    public void ShmClient_RingFull_FallsBackToUdp_WithoutDetachingShm_AndResumesAfterDrain()
+    {
+        string tempShm = Path.Combine(Path.GetTempPath(), $"lh_cs2_full_{Guid.NewGuid():N}.shm");
+        using var udpRx = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        udpRx.Client.ReceiveTimeout = 500;
+        int udpPort = ((IPEndPoint)udpRx.Client.LocalEndPoint!).Port;
+
+        try
+        {
+            CreateMockShm(tempShm, ringCapacity: 4u);
+            using var client = new LhClient(
+                udpHost: "127.0.0.1",
+                udpPort: udpPort,
+                forceUdpOnly: false,
+                customShmFilePath: tempShm,
+                shmRetryIntervalMs: 60_000,
+                shmInodeCheckIntervalMs: 60_000);
+
+            Assert.True(client.IsUsingSharedMemory);
+
+            var pkt = LH_EventPacket.CreateParametric(
+                LH_BusID.WeaponRecoil, LH_ZoneHint.HandRight,
+                LH_Flags.ActiveBraking | LH_Flags.PreferEms,
+                1.80f, 0.20f, 0.50f, 0.22f, 0.85f, 0.90f, 120f, -40f, 45f, LH_WaveShape.Impulse);
+
+            // Fill all 4 slots in the SHM ring
+            for (int i = 0; i < 4; i++)
+            {
+                Assert.True(client.Send(in pkt));
+            }
+            Assert.Equal(4u, ReadRingHead(tempShm));
+
+            // 5th packet hits ring-full guard: must keep SHM attached, preserve head=4, and deliver via UDP fallback
+            Assert.True(client.Send(in pkt));
+            Assert.True(client.IsUsingSharedMemory);
+            Assert.Equal(4u, ReadRingHead(tempShm));
+            Assert.Equal(1, ReceiveUdpPacketCount(udpRx, expectedCount: 1, timeoutMs: 500));
+
+            // Simulate consumer draining the ring -> next Send resumes over SHM immediately
+            WriteRingHeadAndTail(tempShm, head: 4u, tail: 4u);
+            Assert.True(client.Send(in pkt));
+            Assert.True(client.IsUsingSharedMemory);
+            Assert.Equal(5u, ReadRingHead(tempShm));
+        }
+        finally
+        {
+            try { File.Delete(tempShm); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ShmClient_Honors_LH_SHM_PATH_EnvironmentVariable()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        string tempShm = Path.Combine(Path.GetTempPath(), $"lh_cs2_env_{Guid.NewGuid():N}.shm");
+        string? prevEnv = Environment.GetEnvironmentVariable("LH_SHM_PATH");
+
+        try
+        {
+            CreateMockShm(tempShm);
+            Environment.SetEnvironmentVariable("LH_SHM_PATH", tempShm);
+
+            using var client = new LhClient(
+                udpHost: "127.0.0.1",
+                udpPort: 19800,
+                forceUdpOnly: false,
+                customShmFilePath: null,
+                shmRetryIntervalMs: 60_000,
+                shmInodeCheckIntervalMs: 0);
+
+            Assert.True(client.IsUsingSharedMemory);
+
+            var pkt = LH_EventPacket.CreateParametric(
+                LH_BusID.CriticalImpact, LH_ZoneHint.Torso,
+                LH_Flags.ActiveBraking | LH_Flags.SuppressEms,
+                0f, 0.2f, 0.9f, 0.5f, 0.7f, 0.8f, 180f, -50f, 60f, LH_WaveShape.Triangle);
+
+            Assert.True(client.Send(in pkt));
+            Assert.Equal(1u, ReadRingHead(tempShm));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LH_SHM_PATH", prevEnv);
+            try { File.Delete(tempShm); } catch { }
+        }
     }
 }

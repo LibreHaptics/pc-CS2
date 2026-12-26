@@ -2,7 +2,7 @@
   "schemaVersion": 3,
   "id": "pc-CS2",
   "name": "Counter-Strike 2",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "author": "LibreHaptics",
   "description": "Haptic feedback for Counter-Strike 2 on Linux and Windows using official Valve Game State Integration (VAC-safe). Feel weapon recoil, armor, helmet, and body hits, flashbangs, fire, smoke, reloads, C4 events, kills, and low-health heartbeat.",
   "protocols": [

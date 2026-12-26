@@ -386,12 +386,28 @@ public sealed class LhClient : ILhPacketSink, IDisposable
 
         try
         {
-            if (!string.IsNullOrWhiteSpace(_customShmFilePath))
+            string? explicitFilePath = !string.IsNullOrWhiteSpace(_customShmFilePath)
+                ? _customShmFilePath.Trim()
+                : null;
+
+            if (explicitFilePath == null && !OperatingSystem.IsWindows())
             {
-                backingPath = _customShmFilePath;
+                string? envShmPath = Environment.GetEnvironmentVariable("LH_SHM_PATH");
+                explicitFilePath = !string.IsNullOrWhiteSpace(envShmPath)
+                    ? envShmPath.Trim()
+                    : Path.Combine("/dev/shm", LH_IpcConstants.PosixShmFileName);
+            }
+
+            if (explicitFilePath != null)
+            {
+                backingPath = explicitFilePath;
                 if (!File.Exists(backingPath)) return false;
 
-                fs = new FileStream(backingPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                fs = new FileStream(
+                    backingPath,
+                    FileMode.Open,
+                    FileAccess.ReadWrite,
+                    FileShare.ReadWrite | FileShare.Delete);
                 if (fs.Length < LH_IpcConstants.TotalMemorySize)
                 {
                     fs.Dispose();
@@ -410,32 +426,41 @@ public sealed class LhClient : ILhPacketSink, IDisposable
             }
             else if (OperatingSystem.IsWindows())
             {
-                _mmf = MemoryMappedFile.OpenExisting(
-                    LH_IpcConstants.WindowsChannelName,
-                    MemoryMappedFileRights.ReadWrite);
-            }
-            else
-            {
-                backingPath = Path.Combine("/dev/shm", LH_IpcConstants.PosixShmFileName);
-                if (!File.Exists(backingPath)) return false;
-
-                fs = new FileStream(backingPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
-                if (fs.Length < LH_IpcConstants.TotalMemorySize)
+                try
                 {
-                    fs.Dispose();
-                    return false;
+                    _mmf = MemoryMappedFile.OpenExisting(
+                        LH_IpcConstants.WindowsChannelName,
+                        MemoryMappedFileRights.ReadWrite);
                 }
-
-                if (OperatingSystem.IsLinux())
+                catch (FileNotFoundException)
                 {
-                    PosixFileIdentity.TryGetForHandle(fs.SafeFileHandle, out posixId);
-                }
+                    string? envShmPath = Environment.GetEnvironmentVariable("LH_SHM_PATH");
+                    if (string.IsNullOrWhiteSpace(envShmPath))
+                        return false;
 
-                _mmf = MemoryMappedFile.CreateFromFile(
-                    fs, mapName: null, capacity: LH_IpcConstants.TotalMemorySize,
-                    MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, leaveOpen: false);
-                fs = null;
+                    backingPath = envShmPath.Trim();
+                    if (!File.Exists(backingPath)) return false;
+
+                    fs = new FileStream(
+                        backingPath,
+                        FileMode.Open,
+                        FileAccess.ReadWrite,
+                        FileShare.ReadWrite | FileShare.Delete);
+                    if (fs.Length < LH_IpcConstants.TotalMemorySize)
+                    {
+                        fs.Dispose();
+                        return false;
+                    }
+
+                    _mmf = MemoryMappedFile.CreateFromFile(
+                        fs, mapName: null, capacity: LH_IpcConstants.TotalMemorySize,
+                        MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, leaveOpen: false);
+                    fs = null;
+                }
             }
+
+            if (_mmf == null)
+                return false;
 
             _accessor = _mmf.CreateViewAccessor(0, LH_IpcConstants.TotalMemorySize, MemoryMappedFileAccess.ReadWrite);
             _accessor.Read(0, out LH_IPCHeader header);
@@ -574,11 +599,19 @@ public sealed class LhClient : ILhPacketSink, IDisposable
                             copy.sequence_id = ++_sequence;
                         }
 
-                        if (!WritePacketShmSpsc(in copy))
+                        ShmWriteStatus writeStatus = WritePacketShmSpsc(in copy);
+                        if (writeStatus == ShmWriteStatus.RingFull)
+                        {
+                            // Keep SHM attached; fall back to UDP for remaining packets so unread ring slots are never overwritten.
+                            return SendBatchUdp(packets.Slice(i));
+                        }
+
+                        if (writeStatus == ShmWriteStatus.Invalidated)
                         {
                             CleanupSharedMemory();
                             // Attempt an immediate reattach in case Player already recreated the segment
-                            if (TryConnectSharedMemory(notifyOnChange: false) && WritePacketShmSpsc(in copy))
+                            if (TryConnectSharedMemory(notifyOnChange: false) &&
+                                WritePacketShmSpsc(in copy) == ShmWriteStatus.Ok)
                             {
                                 Interlocked.Increment(ref _shmReconnectCount);
                                 string label = ActiveTransportLabel;
@@ -707,30 +740,44 @@ public sealed class LhClient : ILhPacketSink, IDisposable
         }
     }
 
-    private unsafe bool WritePacketShmSpsc(in LH_EventPacket pkt)
+    private enum ShmWriteStatus
     {
-        if (_accessor == null) return false;
+        Ok,
+        RingFull,
+        Invalidated
+    }
+
+    private unsafe ShmWriteStatus WritePacketShmSpsc(in LH_EventPacket pkt)
+    {
+        if (_accessor == null) return ShmWriteStatus.Invalidated;
 
         byte* basePtr = null;
         _accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref basePtr);
         try
         {
-            if (basePtr == null) return false;
+            if (basePtr == null) return ShmWriteStatus.Invalidated;
             byte* ptr = basePtr + _accessor.PointerOffset;
 
             // Verify magic signature 'LOOM' is still active
             uint magic = Volatile.Read(ref Unsafe.AsRef<uint>(ptr + 4));
-            if (magic != LH_IpcConstants.MagicSignature) return false;
+            if (magic != LH_IpcConstants.MagicSignature) return ShmWriteStatus.Invalidated;
 
             ref uint ringHeadRef = ref Unsafe.AsRef<uint>(ptr + 8);
+            ref uint ringTailRef = ref Unsafe.AsRef<uint>(ptr + 12);
             uint currentHead = Volatile.Read(ref ringHeadRef);
+            uint currentTail = Volatile.Read(ref ringTailRef);
+            if (unchecked(currentHead - currentTail) >= _ringCapacity)
+            {
+                return ShmWriteStatus.RingFull;
+            }
+
             uint slot = currentHead % _ringCapacity;
             long packetOffset = LH_IpcConstants.RingOffset + (long)slot * LH_EventPacket.PacketSizeBytes;
 
             Unsafe.WriteUnaligned(ptr + packetOffset, pkt);
             Thread.MemoryBarrier();
-            Volatile.Write(ref ringHeadRef, currentHead + 1u);
-            return true;
+            Volatile.Write(ref ringHeadRef, unchecked(currentHead + 1u));
+            return ShmWriteStatus.Ok;
         }
         finally
         {

@@ -5,7 +5,7 @@
     <TargetFramework>net8.0</TargetFramework>
     <RootNamespace>LibreHaptics.Cs2Gsi</RootNamespace>
     <AssemblyName>LibreHaptics.Cs2Gsi</AssemblyName>
-    <Version>1.0.0</Version>
+    <Version>1.0.2</Version>
     <Authors>LibreHaptics</Authors>
     <Product>LibreHaptics Counter-Strike 2 GSI Bridge</Product>
     <Description>Cross-platform LibreHaptics ABI v1.1 haptics bridge for Counter-Strike 2 using official Valve Game State Integration (GSI).</Description>
